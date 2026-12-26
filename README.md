@@ -69,7 +69,7 @@ camellya
 
 - 握手成功后要等到收到 `connected` 才显示 `你> ` 输入提示并接受提问。
 - 输入问题回车发送；回答以 `助手> ` 前缀输出到标准输出，连接/处理状态、工具进度输出到标准错误。
-- 每次提问生成新的 `request_id`；配置了用户名时每条 `ask` 都携带 `username`。
+- 每次提问生成新的 `request_id`，并携带 `"source": "camellya-terminal-cli"`；配置了用户名时每条 `ask` 还携带 `username`。
 - 输入 `/quit` 或 `/exit` 退出；如果还有已提交但未结束的问题，会等它们收尾后再退出。也可以按 `Ctrl+C` 立即断开。
 - 处于等待另一台设备（`waiting`）时暂停输入，`Ctrl+C` 会发送 `cancel_wait` 并退出。
 - 进行中收到 `draining` 时继续展示已有结果，但暂停发送新问题；`resumed` 后恢复。
@@ -89,7 +89,7 @@ camellya --headless "今天有什么安排？"
 - 使用 `POST /api/conversation/ask`，`Content-Type: application/json`、`Accept: text/event-stream`，保持响应流直到收到 `run.finished` 或 `disconnected`。
 - **标准输出只包含回复正文**；`[已受理]`、`[处理中]`、`[已完成]` 等进度写到标准错误，方便脚本重定向。
 - 按到达顺序输出每条 `message`；支持 SSE 分块跨事件、跨行和跨 UTF-8 字符，忽略 `: keepalive` 注释。
-- 用户名留空时请求体不带 `username`；每次请求生成新的 `request_id`；超长（超过 200000 字符）或空白问题在本地直接拒绝。
+- 请求体固定携带 `"source": "camellya-terminal-cli(headless)"`，用于让 Agent 区分无头模式；用户名留空时不带 `username`；每次请求生成新的 `request_id`；超长（超过 200000 字符）或空白问题在本地直接拒绝。
 - `run.finished` 的 `status` 为 `done` 时退出码为 0；`failed`、`interrupted` 或其他状态退出码非 0，但已收到的内容仍会保留在标准输出。
 - HTTP 401 提示更新令牌；HTTP 404 提示重新检查地址或验证连接。
 - 响应流中断、服务端提前结束或返回 `disconnected` 而没有 `run.finished` 时，提示「结果未确认」并以非 0 退出。**不会自动重发问题**，请先查看网页历史。
@@ -100,7 +100,7 @@ camellya --headless "今天有什么安排？"
 - 纯行式交互，不提供全屏 TUI，也不做逐 token 草稿流式显示；每条 `message` 本身就是完整内容块。
 - 意外断线或业务关闭后不自动重连，也不会自动重发在途问题；需要重新运行 `camellya`。
 - 文本消息直接显示；图片、音频、视频和文件消息目前只显示类型、名称、MIME 和链接占位，不下载附件。
-- 不解析也不发送可选的 `source` / `source_fields`；只使用已配置的用户名。
+- 不发送可选的 `source_fields`，也不支持自定义 `source`；两种运行模式分别使用固定的来源标识，用户名使用已配置的值。
 - 无头模式的问题通过命令行参数传入，不读取标准输入里的交互输入。
 
 ## TLS 与连接排查

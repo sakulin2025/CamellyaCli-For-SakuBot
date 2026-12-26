@@ -4,6 +4,10 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 pub const MAX_TEXT_CHARS: usize = 200_000;
+/// 持续对话（WebSocket）请求携带的来源标识。
+pub const SOURCE_CONTINUOUS: &str = "camellya-terminal-cli";
+/// 无头模式（一次性问答）请求携带的来源标识。
+pub const SOURCE_HEADLESS: &str = "camellya-terminal-cli(headless)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatus {
@@ -53,10 +57,12 @@ pub fn validate_outgoing_text(text: &str) -> Result<(), String> {
 }
 
 /// 生成提问 JSON。HTTP 单次询问不带 `type`，WebSocket 帧带 `"type":"ask"`。
+/// 两种方式都会携带 `source`，供 Agent 识别消息来自哪个运行模式。
 pub fn build_ask_payload(
     text: &str,
     request_id: &str,
     username: Option<&str>,
+    source: &str,
     websocket: bool,
 ) -> Value {
     let mut payload = Map::new();
@@ -70,6 +76,9 @@ pub fn build_ask_payload(
     );
     if let Some(username) = username.filter(|name| !name.is_empty()) {
         payload.insert("username".to_string(), Value::String(username.to_string()));
+    }
+    if !source.is_empty() {
+        payload.insert("source".to_string(), Value::String(source.to_string()));
     }
     Value::Object(payload)
 }
@@ -168,17 +177,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ws_payload_has_type_and_optional_username() {
-        let payload = build_ask_payload("你好", "req-1", Some("小林"), true);
+    fn ws_payload_has_type_source_and_optional_username() {
+        let payload = build_ask_payload("你好", "req-1", Some("小林"), SOURCE_CONTINUOUS, true);
         assert_eq!(payload["type"], "ask");
         assert_eq!(payload["text"], "你好");
         assert_eq!(payload["request_id"], "req-1");
         assert_eq!(payload["username"], "小林");
+        assert_eq!(payload["source"], "camellya-terminal-cli");
 
-        let http_payload = build_ask_payload("你好", "req-2", None, false);
+        let http_payload = build_ask_payload("你好", "req-2", None, SOURCE_HEADLESS, false);
         assert!(http_payload.get("type").is_none());
         assert!(http_payload.get("username").is_none());
         assert_eq!(http_payload["request_id"], "req-2");
+        assert_eq!(http_payload["source"], "camellya-terminal-cli(headless)");
     }
 
     #[test]

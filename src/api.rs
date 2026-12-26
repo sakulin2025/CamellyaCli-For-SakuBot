@@ -2,8 +2,8 @@
 
 use crate::config::{self, AppConfig};
 use crate::protocol::{
-    RunStatus, build_ask_payload, describe_disconnect_reason, describe_protocol_error, event_type,
-    format_message_event, validate_outgoing_text,
+    RunStatus, SOURCE_HEADLESS, build_ask_payload, describe_disconnect_reason,
+    describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
 };
 use crate::sse::SseParser;
 use futures_util::StreamExt;
@@ -218,7 +218,13 @@ pub async fn ask_once<W: Write, R: Write>(
     validate_outgoing_text(text)?;
     let authorization = authorization_header(token)?;
     let request_id = Uuid::new_v4().simple().to_string();
-    let payload = build_ask_payload(text, &request_id, config.username.as_deref(), false);
+    let payload = build_ask_payload(
+        text,
+        &request_id,
+        config.username.as_deref(),
+        SOURCE_HEADLESS,
+        false,
+    );
 
     let response = client
         .post(config::ask_url(&config.base_url))

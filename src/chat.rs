@@ -3,8 +3,8 @@
 use crate::api::authorization_header;
 use crate::config::{self, AppConfig};
 use crate::protocol::{
-    RunStatus, build_ask_payload, describe_disconnect_reason, describe_protocol_error, event_type,
-    format_message_event, validate_outgoing_text,
+    RunStatus, SOURCE_CONTINUOUS, build_ask_payload, describe_disconnect_reason,
+    describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -254,7 +254,13 @@ impl ChatState {
         }
 
         let request_id = Uuid::new_v4().simple().to_string();
-        let payload = build_ask_payload(line, &request_id, self.username.as_deref(), true);
+        let payload = build_ask_payload(
+            line,
+            &request_id,
+            self.username.as_deref(),
+            SOURCE_CONTINUOUS,
+            true,
+        );
         ws.send(Message::text(payload.to_string()))
             .await
             .map_err(|_| self.connection_problem("发送问题失败"))?;

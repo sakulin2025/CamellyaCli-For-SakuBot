@@ -1,0 +1,250 @@
+//! 会话端点共享的 JSON 事件约定与文本格式化。
+
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+pub const MAX_TEXT_CHARS: usize = 200_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunStatus {
+    Done,
+    Failed,
+    Interrupted,
+    Other(String),
+}
+
+impl RunStatus {
+    pub fn from_event(event: &Value) -> Self {
+        match event.get("status").and_then(Value::as_str) {
+            Some("done") => Self::Done,
+            Some("failed") => Self::Failed,
+            Some("interrupted") => Self::Interrupted,
+            Some(other) => Self::Other(other.to_string()),
+            None => Self::Other("未知".to_string()),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    pub fn status_line(&self) -> String {
+        match self {
+            Self::Done => "[已完成]".to_string(),
+            Self::Failed => "[失败] 本次运行失败，已保留收到的内容。".to_string(),
+            Self::Interrupted => "[已中断] 本次运行已中断，已保留收到的内容。".to_string(),
+            Self::Other(status) => format!("[已结束] 运行状态：{status}"),
+        }
+    }
+}
+
+pub fn event_type(event: &Value) -> Option<&str> {
+    event.get("type").and_then(Value::as_str)
+}
+
+pub fn validate_outgoing_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("问题不能为空。".to_string());
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("问题过长：最多 {MAX_TEXT_CHARS} 个字符。"));
+    }
+    Ok(())
+}
+
+/// 生成提问 JSON。HTTP 单次询问不带 `type`，WebSocket 帧带 `"type":"ask"`。
+pub fn build_ask_payload(
+    text: &str,
+    request_id: &str,
+    username: Option<&str>,
+    websocket: bool,
+) -> Value {
+    let mut payload = Map::new();
+    if websocket {
+        payload.insert("type".to_string(), Value::String("ask".to_string()));
+    }
+    payload.insert("text".to_string(), Value::String(text.to_string()));
+    payload.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    if let Some(username) = username.filter(|name| !name.is_empty()) {
+        payload.insert("username".to_string(), Value::String(username.to_string()));
+    }
+    Value::Object(payload)
+}
+
+/// 把一条 `message` 事件格式化为可显示的文本。
+///
+/// 同一次发送的多个内容块共用 `response_id`，按 `part_index` 区分；
+/// 对重复的 `(response_id, part_index)` 只展示一次。
+pub fn format_message_event(
+    event: &Value,
+    seen_parts: &mut HashSet<(String, u64)>,
+) -> Option<String> {
+    let content = event.get("content")?;
+
+    if let (Some(response_id), Some(part_index)) = (
+        event.get("response_id").and_then(Value::as_str),
+        event.get("part_index").and_then(Value::as_u64),
+    ) && !seen_parts.insert((response_id.to_string(), part_index))
+    {
+        return None;
+    }
+
+    format_content(content)
+}
+
+/// 文本消息返回原文；附件类内容只显示元数据占位，不自动下载或携带令牌访问。
+pub fn format_content(content: &Value) -> Option<String> {
+    let kind = content.get("type").and_then(Value::as_str)?;
+
+    if kind == "text" {
+        return content
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+
+    let label = match kind {
+        "image" => "图片",
+        "audio" => "音频",
+        "video" => "视频",
+        "file" => "文件",
+        _ => return Some(format!("[暂不支持的回复内容类型：{kind}]")),
+    };
+
+    let clean = |key: &str| {
+        content
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.replace(['\r', '\n'], " "))
+            .filter(|value| !value.is_empty())
+    };
+    let name = clean("name");
+    let mime = clean("mime");
+    let url = clean("url");
+
+    let mut line = format!("[{label}]");
+    if let Some(name) = name {
+        line.push(' ');
+        line.push_str(&name);
+    }
+    if let Some(mime) = mime {
+        line.push_str(&format!(" ({mime})"));
+    }
+    if let Some(url) = url {
+        line.push(' ');
+        line.push_str(&url);
+    }
+    Some(line)
+}
+
+pub fn describe_protocol_error(code: Option<&str>) -> String {
+    match code {
+        Some("busy") => "当前无法发送：实例正忙。".to_string(),
+        Some("duplicate_request") => "当前无法发送：请求 ID 重复。".to_string(),
+        Some("invalid_request") => "当前无法发送：请求格式无效。".to_string(),
+        Some(other) => format!("服务端返回错误：{other}"),
+        None => "服务端返回了一个未知错误。".to_string(),
+    }
+}
+
+/// 将关闭码或 disconnected.reason 转为易读提示。
+pub fn describe_disconnect_reason(reason: &str) -> String {
+    match reason {
+        "cancelled" => "已取消等待（cancelled）".to_string(),
+        "replaced" => "已在另一台设备连接（replaced）".to_string(),
+        "busy" => "已有设备等待接入，请稍后手动重试（busy）".to_string(),
+        "disabled" => "实例已关闭会话端点（disabled）".to_string(),
+        "" => "服务端结束了连接".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ws_payload_has_type_and_optional_username() {
+        let payload = build_ask_payload("你好", "req-1", Some("小林"), true);
+        assert_eq!(payload["type"], "ask");
+        assert_eq!(payload["text"], "你好");
+        assert_eq!(payload["request_id"], "req-1");
+        assert_eq!(payload["username"], "小林");
+
+        let http_payload = build_ask_payload("你好", "req-2", None, false);
+        assert!(http_payload.get("type").is_none());
+        assert!(http_payload.get("username").is_none());
+        assert_eq!(http_payload["request_id"], "req-2");
+    }
+
+    #[test]
+    fn validates_question_length_in_characters() {
+        assert!(validate_outgoing_text("   ").is_err());
+        assert!(validate_outgoing_text("你好").is_ok());
+        let limit = "好".repeat(MAX_TEXT_CHARS);
+        assert!(validate_outgoing_text(&limit).is_ok());
+        let too_long = "好".repeat(MAX_TEXT_CHARS + 1);
+        assert!(validate_outgoing_text(&too_long).is_err());
+    }
+
+    #[test]
+    fn formats_text_and_attachment_contents() {
+        assert_eq!(
+            format_content(&json!({"type": "text", "text": "上午有一次组会。"})).as_deref(),
+            Some("上午有一次组会。")
+        );
+        assert_eq!(
+            format_content(&json!({
+                "type": "image",
+                "name": "shot.png",
+                "mime": "image/png",
+                "url": "/api/conversation/files/abc"
+            }))
+            .as_deref(),
+            Some("[图片] shot.png (image/png) /api/conversation/files/abc")
+        );
+        assert!(format_content(&json!({"type": "text"})).is_none());
+    }
+
+    #[test]
+    fn deduplicates_message_parts_and_keeps_distinct_ones() {
+        let mut seen = HashSet::new();
+        let part = json!({
+            "type": "message",
+            "response_id": "m1",
+            "part_index": 0,
+            "content": {"type": "text", "text": "第一段"}
+        });
+        assert_eq!(
+            format_message_event(&part, &mut seen).as_deref(),
+            Some("第一段")
+        );
+        assert!(format_message_event(&part, &mut seen).is_none());
+
+        let another = json!({
+            "type": "message",
+            "response_id": "m1",
+            "part_index": 1,
+            "content": {"type": "text", "text": "第二段"}
+        });
+        assert_eq!(
+            format_message_event(&another, &mut seen).as_deref(),
+            Some("第二段")
+        );
+
+        // 没有 response_id 的 Agent 主动消息不做去重过滤。
+        let push = json!({"type": "message", "content": {"type": "text", "text": "主动消息"}});
+        assert_eq!(
+            format_message_event(&push, &mut seen).as_deref(),
+            Some("主动消息")
+        );
+        assert_eq!(
+            format_message_event(&push, &mut seen).as_deref(),
+            Some("主动消息")
+        );
+    }
+}

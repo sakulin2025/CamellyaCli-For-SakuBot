@@ -1,0 +1,125 @@
+# camellya
+
+`camellya` 是一个用 Rust 编写的 SakuBot 对外会话端点终端客户端。第一版只提供简单的行式输入输出，不包含 TUI。
+
+- **首次启动引导配置**：填写 SakuBot 地址、管理令牌和可选用户名，验证通过后保存。
+- **默认持续对话**：使用 WebSocket（`https` → `wss`，`http` → `ws`），收到 `connected` 后才允许输入。
+- **无头模式**：`--headless` 对应一次性问答（HTTP POST + SSE），回答写入标准输出后退出。
+- 编译产物名为 `camellya`（Windows 下为 `camellya.exe`）。
+
+协议依据见 [doc.md](doc.md)。
+
+## 构建
+
+需要 Rust stable（本项目使用 Rust 2024 Edition 开发）。Windows 使用 MSVC 工具链。
+
+```powershell
+cargo build --release
+# 产物：target\release\camellya.exe
+```
+
+调试构建产物为 `target\debug\camellya.exe`。也可以直接用 `cargo run -- <参数>`。
+
+## 首次启动与配置
+
+```powershell
+camellya
+```
+
+首次启动会依次询问：
+
+1. **SakuBot 地址**：例如 `https://bot.example.com` 或本机 `http://127.0.0.1:6190`。只接受 `http` / `https`，末尾斜杠会被去掉，反向代理的路径前缀会保留。
+2. **访问密钥**：SakuBot 控制台的管理令牌。在真实终端中输入不回显，程序自动添加 `Bearer ` 前缀。
+3. **用户名**：可选，在连接验证成功后询问。留空则不发送 `username` 字段；填写后每次提问都会携带。
+
+提交后会只读调用 `GET /api/conversation-sources` 验证连接：先检查响应为 JSON 且 `items` 是数组，再按 `id == "messaging.endpoint"` 查找会话端点。
+
+| 验证结果 | 程序行为 |
+| --- | --- |
+| 200，找到端点，状态 `disconnected` | 验证成功，保存配置并进入持续对话 |
+| 200，找到端点，状态 `connected` | 提示可能接管另一台设备；首次启动会询问是否仍要启动持续对话，也可以只用无头模式 |
+| 200，列表中没有端点 | 提示前往「运行设置 → 唤醒与主对话 → 主对话 → 会话端点」开启，不保存配置 |
+| 401 | 提示访问密钥无效，只重新询问令牌并重试验证 |
+| 404、返回网页或结构不符 | 提示检查地址、端口、路径前缀和反向代理，不保存配置 |
+| 超时、连接失败或证书错误 | 提示检查网络、地址和证书，不保存配置；不会绕过证书校验 |
+
+初始化成功且端点空闲时，配置保存后会直接进入持续对话。
+
+### 修改配置
+
+```powershell
+camellya --init
+```
+
+重新填写并验证连接。只有新地址和令牌验证通过后才会更新保存；如果地址发生变化，新配置保存成功后会清理旧地址在凭据库中的令牌。配置损坏时也可以用 `--init` 覆盖修复。
+
+### 配置与密钥存放在哪里
+
+- **配置文件**：`<系统用户配置目录>/camellya/config.json`（Windows 通常为 `%APPDATA%\camellya\config.json`），只包含 `base_url` 和可选的 `username`，**不包含令牌**。设置环境变量 `CAMELLYA_CONFIG_DIR` 可覆盖配置目录。
+- **访问密钥**：保存在系统凭据库，服务名为 `camellya-cli`，账户名为规范化后的实例地址（按实例分别保存）。Windows 使用 Credential Manager，macOS 使用 Keychain，Linux 使用 Secret Service（需要可用的密钥环服务）。凭据库不可用时直接报错，不会退回到明文文件。
+- 令牌不会出现在 URL、命令行参数、标准输出、状态日志或配置文件中。
+
+## 持续对话（默认，WebSocket）
+
+```powershell
+camellya
+```
+
+启动后程序把基础地址的协议替换为 WebSocket 协议并追加 `/api/conversation/ws`，在握手请求头中携带 `Authorization: Bearer <令牌>`。
+
+- 握手成功后要等到收到 `connected` 才显示 `你> ` 输入提示并接受提问。
+- 输入问题回车发送；回答以 `助手> ` 前缀输出到标准输出，连接/处理状态、工具进度输出到标准错误。
+- 每次提问生成新的 `request_id`；配置了用户名时每条 `ask` 都携带 `username`。
+- 输入 `/quit` 或 `/exit` 退出；如果还有已提交但未结束的问题，会等它们收尾后再退出。也可以按 `Ctrl+C` 立即断开。
+- 处于等待另一台设备（`waiting`）时暂停输入，`Ctrl+C` 会发送 `cancel_wait` 并退出。
+- 进行中收到 `draining` 时继续展示已有结果，但暂停发送新问题；`resumed` 后恢复。
+- 工具事件会显示 `display.label`（没有时用 `name`）及完成/失败状态，单个工具失败不影响继续接收回复。
+- 收到 `error` 时按 `code` 提示 `busy`、`duplicate_request` 或 `invalid_request`，并恢复输入。
+- 同一内容的重复 `(response_id, part_index)` 只展示一次；没有 `request_id` 的 Agent 主动推送也会显示；未知事件类型直接跳过。
+- 管道输入结束时，会等待已提交的问题收到最终事件后退出，便于简单脚本测试。
+
+## 无头模式（一次性问答）
+
+先完成过一次初始化，然后：
+
+```powershell
+camellya --headless "今天有什么安排？"
+```
+
+- 使用 `POST /api/conversation/ask`，`Content-Type: application/json`、`Accept: text/event-stream`，保持响应流直到收到 `run.finished` 或 `disconnected`。
+- **标准输出只包含回复正文**；`[已受理]`、`[处理中]`、`[已完成]` 等进度写到标准错误，方便脚本重定向。
+- 按到达顺序输出每条 `message`；支持 SSE 分块跨事件、跨行和跨 UTF-8 字符，忽略 `: keepalive` 注释。
+- 用户名留空时请求体不带 `username`；每次请求生成新的 `request_id`；超长（超过 200000 字符）或空白问题在本地直接拒绝。
+- `run.finished` 的 `status` 为 `done` 时退出码为 0；`failed`、`interrupted` 或其他状态退出码非 0，但已收到的内容仍会保留在标准输出。
+- HTTP 401 提示更新令牌；HTTP 404 提示重新检查地址或验证连接。
+- 响应流中断、服务端提前结束或返回 `disconnected` 而没有 `run.finished` 时，提示「结果未确认」并以非 0 退出。**不会自动重发问题**，请先查看网页历史。
+- 未初始化时无头模式不会弹出向导，而是提示先运行 `camellya --init`。
+
+## 第一版的边界
+
+- 纯行式交互，不提供全屏 TUI，也不做逐 token 草稿流式显示；每条 `message` 本身就是完整内容块。
+- 意外断线或业务关闭后不自动重连，也不会自动重发在途问题；需要重新运行 `camellya`。
+- 文本消息直接显示；图片、音频、视频和文件消息目前只显示类型、名称、MIME 和链接占位，不下载附件。
+- 不解析也不发送可选的 `source` / `source_fields`；只使用已配置的用户名。
+- 无头模式的问题通过命令行参数传入，不读取标准输入里的交互输入。
+
+## 开发与验证
+
+```powershell
+cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
+
+源代码结构：
+
+| 文件 | 职责 |
+| --- | --- |
+| [src/main.rs](src/main.rs) | 命令行入口、首次启动流程与退出码 |
+| [src/config.rs](src/config.rs) | 地址/用户名规范化、ws(s) 地址推导、配置文件读写 |
+| [src/credentials.rs](src/credentials.rs) | 系统凭据库中的令牌存取 |
+| [src/setup.rs](src/setup.rs) | 首次启动/`--init` 配置向导 |
+| [src/api.rs](src/api.rs) | 只读验证、单次询问（POST + SSE） |
+| [src/sse.rs](src/sse.rs) | 增量 SSE 解析器 |
+| [src/protocol.rs](src/protocol.rs) | 共用 JSON 事件约定与内容格式化 |
+| [src/chat.rs](src/chat.rs) | WebSocket 持续对话与行式输入输出 |

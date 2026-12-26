@@ -1,11 +1,15 @@
 //! 首次启动与 `--init` 共用的连接配置向导。
 
 use crate::api::{self, EndpointState, ValidationOutcome};
-use crate::config::{AppConfig, normalize_base_url, normalize_username, save_config_to};
+use crate::config::{
+    AppConfig, normalize_base_url, normalize_device_access_hint, normalize_username, save_config_to,
+};
 use crate::credentials::CredentialStore;
 use reqwest::Client;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+
+const INPUT_ENDED_MESSAGE: &str = "输入已结束，初始化已取消，配置未保存。";
 
 pub trait Prompter {
     /// 普通输入行（去掉行尾换行），终端输入结束返回错误。
@@ -39,7 +43,7 @@ impl ConsolePrompter {
             .read_line(&mut input)
             .map_err(|err| format!("读取输入失败：{err}"))?;
         if read == 0 {
-            return Err("输入已结束，初始化已取消，配置未保存。".to_string());
+            return Err(INPUT_ENDED_MESSAGE.to_string());
         }
         Ok(input.trim_end_matches(['\r', '\n']).to_string())
     }
@@ -115,7 +119,41 @@ pub fn describe_validation_failure(outcome: &ValidationOutcome) -> String {
     }
 }
 
-/// 运行向导：填写地址、令牌、可选用户名 → 只读验证 → 保存。
+/// 是否明确回答「是」。只有 `y`、`yes`、`是`（忽略大小写和首尾空白）算同意；
+/// 直接回车、`n`、其他内容一律按默认的否处理。
+pub fn is_yes(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "是"
+    )
+}
+
+/// 初始化末尾的设备访问记录。
+///
+/// 先询问实例能否访问此设备，默认否（直接回车、EOF 或非肯定回答都不记录任何内容）。
+/// 只有明确回答是，才继续询问并记录 Agent 访问这台电脑的提示词；提示词必须非空且为单行。
+fn prompt_device_access(prompter: &mut dyn Prompter) -> Result<Option<String>, String> {
+    let answer = match prompter.line("该 SakuBot 实例能不能访问到此设备？(y/N)：") {
+        Ok(answer) => answer,
+        // 非交互输入在默认答案处结束，等价于直接回车选择 N；其他 IO 错误仍向上传递。
+        Err(err) if err == INPUT_ENDED_MESSAGE => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !is_yes(&answer) {
+        return Ok(None);
+    }
+
+    loop {
+        let input = prompter.line("Agent 如何访问到这台电脑（提示词）：")?;
+        match normalize_device_access_hint(&input) {
+            Ok(Some(hint)) => return Ok(Some(hint)),
+            Ok(None) => println!("访问提示不能为空，请描述 Agent 如何访问到这台电脑。"),
+            Err(err) => println!("{err}"),
+        }
+    }
+}
+
+/// 运行向导：填写地址、令牌、只读验证、可选用户名 → 可选设备访问记录 → 保存。
 ///
 /// 令牌先写入系统凭据库（以规范化后的实例地址为账户），再把不含密钥的配置写入磁盘。
 /// 重配置到新地址时，仅在新配置保存成功后才清理旧地址的令牌。
@@ -163,7 +201,8 @@ pub async fn run_setup(
                         }
                     }
                 };
-                let config = AppConfig::new(address.clone(), username.clone());
+                let mut config = AppConfig::new(address.clone(), username.clone());
+                config.device_access_hint = prompt_device_access(prompter)?;
 
                 store.set_token(&config.base_url, &token)?;
                 if let Err(err) = save_config_to(config_path, &config) {
@@ -204,6 +243,37 @@ pub async fn run_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedPrompter {
+        answers: VecDeque<Result<String, String>>,
+        prompts: Vec<String>,
+    }
+
+    impl ScriptedPrompter {
+        fn new(answers: &[&str]) -> Self {
+            Self {
+                answers: answers
+                    .iter()
+                    .map(|answer| Ok((*answer).to_string()))
+                    .collect(),
+                prompts: Vec::new(),
+            }
+        }
+    }
+
+    impl Prompter for ScriptedPrompter {
+        fn line(&mut self, prompt: &str) -> Result<String, String> {
+            self.prompts.push(prompt.to_string());
+            self.answers
+                .pop_front()
+                .unwrap_or_else(|| Err(INPUT_ENDED_MESSAGE.to_string()))
+        }
+
+        fn secret(&mut self, prompt: &str) -> Result<String, String> {
+            self.line(prompt)
+        }
+    }
 
     #[test]
     fn validation_messages_distinguish_connected_and_disconnected() {
@@ -232,5 +302,47 @@ mod tests {
         assert!(
             describe_validation_failure(&ValidationOutcome::UnexpectedStatus(503)).contains("503")
         );
+    }
+
+    #[test]
+    fn yes_parser_requires_explicit_affirmative_answer() {
+        for answer in ["y", "Y", "yes", " YES ", "是"] {
+            assert!(is_yes(answer), "{answer:?} should be accepted");
+        }
+        for answer in ["", " ", "n", "N", "no", "不确定", "yep"] {
+            assert!(!is_yes(answer), "{answer:?} should be treated as no");
+        }
+    }
+
+    #[test]
+    fn device_access_is_not_recorded_when_answer_is_no_or_missing() {
+        for answers in [&[][..], &[""], &["n"], &["N"], &["不确定"]] {
+            let mut prompter = ScriptedPrompter::new(answers);
+            let hint = prompt_device_access(&mut prompter).unwrap();
+            assert_eq!(hint, None);
+            // 只问了第一个问题；默认否时绝不进入提示词步骤。
+            assert_eq!(prompter.prompts.len(), 1);
+            assert!(prompter.prompts[0].contains("该 SakuBot 实例能不能访问到此设备？(y/N)"));
+        }
+    }
+
+    #[test]
+    fn device_access_yes_records_non_empty_single_line_hint() {
+        let mut prompter = ScriptedPrompter::new(&[
+            "Y",
+            "",
+            "   ",
+            "  通过 Tailscale SSH 访问 actre@100.64.0.10  ",
+        ]);
+        let hint = prompt_device_access(&mut prompter).unwrap();
+        assert_eq!(
+            hint.as_deref(),
+            Some("通过 Tailscale SSH 访问 actre@100.64.0.10")
+        );
+        assert_eq!(prompter.prompts.len(), 4);
+        assert_eq!(prompter.prompts[1], "Agent 如何访问到这台电脑（提示词）：");
+
+        let mut eof_after_yes = ScriptedPrompter::new(&["y"]);
+        assert!(prompt_device_access(&mut eof_after_yes).is_err());
     }
 }

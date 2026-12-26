@@ -8,7 +8,7 @@ mod sse;
 
 use clap::Parser;
 use credentials::{CredentialStore, KeyringStore};
-use setup::Prompter;
+use setup::{Prompter, is_yes};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,13 +27,6 @@ struct Cli {
     /// 重新运行初始化向导：验证地址、访问密钥和用户名并保存配置
     #[arg(long)]
     init: bool,
-}
-
-fn is_yes(answer: &str) -> bool {
-    matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes" | "是"
-    )
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {

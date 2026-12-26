@@ -2,7 +2,7 @@
 
 use crate::config::{self, AppConfig};
 use crate::protocol::{
-    RunStatus, SOURCE_HEADLESS, build_ask_payload, describe_disconnect_reason,
+    DeviceAccess, RunStatus, SOURCE_HEADLESS, build_ask_payload, describe_disconnect_reason,
     describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
 };
 use crate::sse::SseParser;
@@ -218,12 +218,24 @@ pub async fn ask_once<W: Write, R: Write>(
     validate_outgoing_text(text)?;
     let authorization = authorization_header(token)?;
     let request_id = Uuid::new_v4().simple().to_string();
+    // 目录取本次调用时终端进程的实际工作目录；未启用设备访问时不查询也不发送。
+    let directory = if config.device_access_hint.is_some() {
+        Some(config::current_directory()?)
+    } else {
+        None
+    };
+    let device_access = config
+        .device_access_hint
+        .as_deref()
+        .zip(directory.as_deref())
+        .map(|(hint, directory)| DeviceAccess { hint, directory });
     let payload = build_ask_payload(
         text,
         &request_id,
         config.username.as_deref(),
         SOURCE_HEADLESS,
         false,
+        device_access,
     );
 
     let response = client

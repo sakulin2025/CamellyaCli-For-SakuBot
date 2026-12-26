@@ -1,4 +1,4 @@
-//! 本地非敏感配置：只保存实例地址和可选用户名。
+//! 本地非敏感配置：只保存实例地址、可选用户名，以及可选的设备访问提示。
 //! 访问密钥永远不写入这个文件，而是按实例地址保存到系统凭据库。
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,10 @@ pub struct AppConfig {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// 用户确认 SakuBot 实例可以访问此设备后，记录的「Agent 如何访问到这台电脑」提示。
+    /// `None` 表示未启用设备访问扩展字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_access_hint: Option<String>,
 }
 
 impl AppConfig {
@@ -22,6 +26,7 @@ impl AppConfig {
         Self {
             base_url: base_url.into(),
             username,
+            device_access_hint: None,
         }
     }
 }
@@ -77,8 +82,19 @@ pub fn load_config_from(path: &Path) -> Result<Option<AppConfig>, String> {
             path.display()
         )
     })?;
+    let device_access_hint = normalize_device_access_hint(
+        config.device_access_hint.as_deref().unwrap_or(""),
+    )
+    .map_err(|_| {
+        format!(
+            "配置文件 {} 中的设备访问提示格式无效。请运行 `camellya --init` 重新初始化。",
+            path.display()
+        )
+    })?;
 
-    Ok(Some(AppConfig::new(normalized, username)))
+    let mut config = AppConfig::new(normalized, username);
+    config.device_access_hint = device_access_hint;
+    Ok(Some(config))
 }
 
 /// 原子地写入不含密钥的配置。
@@ -160,6 +176,29 @@ pub fn normalize_username(input: &str) -> Result<Option<String>, String> {
         return Err("用户名必须是单行文本。".to_string());
     }
     Ok(Some(trimmed.to_string()))
+}
+
+/// 规范化设备访问提示：去掉首尾空白，空字符串视为未启用；只接受单行文本。
+pub fn normalize_device_access_hint(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains(['\r', '\n']) {
+        return Err("访问提示必须是单行文本。".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// 当前终端进程的工作目录，用作请求里的「目录」来源字段。
+pub fn current_directory() -> Result<String, String> {
+    let directory =
+        std::env::current_dir().map_err(|err| format!("无法确定当前终端所在目录：{err}"))?;
+    let directory = directory.to_string_lossy().into_owned();
+    if directory.is_empty() || directory.contains(['\r', '\n']) {
+        return Err("当前终端目录为空或包含换行符，无法作为来源字段发送。".to_string());
+    }
+    Ok(directory)
 }
 
 /// 根据基础地址生成会话端点 WebSocket 地址：https -> wss，http -> ws。
@@ -252,5 +291,31 @@ mod tests {
         assert!(!json.contains("Bearer"));
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, config);
+    }
+
+    #[test]
+    fn normalizes_device_access_hint_and_rejects_multiline() {
+        assert_eq!(
+            normalize_device_access_hint("  通过 Tailscale SSH 访问  ").unwrap(),
+            Some("通过 Tailscale SSH 访问".to_string())
+        );
+        assert_eq!(normalize_device_access_hint("   ").unwrap(), None);
+        assert!(normalize_device_access_hint("第一行\n第二行").is_err());
+    }
+
+    #[test]
+    fn device_access_hint_is_optional_and_omitted_when_disabled() {
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"base_url":"https://bot.example.com"}"#).unwrap();
+        assert_eq!(legacy.device_access_hint, None);
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("device_access_hint"));
+
+        let mut enabled = AppConfig::new("https://bot.example.com", Some("小林".into()));
+        enabled.device_access_hint = Some("请通过 SSH 登录用户 actre@192.168.1.20".to_string());
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains("device_access_hint"));
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, enabled);
     }
 }

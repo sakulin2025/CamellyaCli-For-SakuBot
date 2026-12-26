@@ -3,7 +3,7 @@
 use crate::api::authorization_header;
 use crate::config::{self, AppConfig};
 use crate::protocol::{
-    RunStatus, SOURCE_CONTINUOUS, build_ask_payload, describe_disconnect_reason,
+    DeviceAccess, RunStatus, SOURCE_CONTINUOUS, build_ask_payload, describe_disconnect_reason,
     describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -53,6 +53,7 @@ struct ChatState {
     stdin_closed: bool,
     prompt_visible: bool,
     username: Option<String>,
+    device_access_hint: Option<String>,
     /// 已发出但尚未随 run.finished 收尾的本地 request_id。
     pending: HashSet<String>,
     active_runs: HashSet<String>,
@@ -61,7 +62,11 @@ struct ChatState {
 }
 
 impl ChatState {
-    fn new(interactive: bool, username: Option<String>) -> Self {
+    fn new(
+        interactive: bool,
+        username: Option<String>,
+        device_access_hint: Option<String>,
+    ) -> Self {
         Self {
             link: LinkState::Connecting,
             interactive,
@@ -69,6 +74,7 @@ impl ChatState {
             stdin_closed: false,
             prompt_visible: false,
             username,
+            device_access_hint,
             pending: HashSet::new(),
             active_runs: HashSet::new(),
             tool_labels: HashMap::new(),
@@ -254,12 +260,24 @@ impl ChatState {
         }
 
         let request_id = Uuid::new_v4().simple().to_string();
+        // 每次发送时读取当前终端工作目录；未启用设备访问时既不出现在请求中也不查询。
+        let directory = if self.device_access_hint.is_some() {
+            Some(config::current_directory()?)
+        } else {
+            None
+        };
+        let device_access = self
+            .device_access_hint
+            .as_deref()
+            .zip(directory.as_deref())
+            .map(|(hint, directory)| DeviceAccess { hint, directory });
         let payload = build_ask_payload(
             line,
             &request_id,
             self.username.as_deref(),
             SOURCE_CONTINUOUS,
             true,
+            device_access,
         );
         ws.send(Message::text(payload.to_string()))
             .await
@@ -382,7 +400,11 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
     };
 
     let interactive = io::stdin().is_terminal();
-    let mut state = ChatState::new(interactive, config.username.clone());
+    let mut state = ChatState::new(
+        interactive,
+        config.username.clone(),
+        config.device_access_hint.clone(),
+    );
 
     // 用独立 OS 线程读取标准输入；不占用 Tokio 的阻塞线程池，退出时不会拖住进程。
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
@@ -535,7 +557,7 @@ mod tests {
 
     #[test]
     fn pending_request_is_cleared_when_run_finishes() {
-        let mut state = ChatState::new(false, None);
+        let mut state = ChatState::new(false, None, None);
         state.link = LinkState::Connected;
         state.pending.insert("q1".into());
         state.active_runs.insert("r1".into());

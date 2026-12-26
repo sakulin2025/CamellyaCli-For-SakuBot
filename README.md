@@ -2,7 +2,7 @@
 
 `camellya` 是一个用 Rust 编写的 SakuBot 对外会话端点终端客户端。第一版只提供简单的行式输入输出，不包含 TUI。
 
-- **首次启动引导配置**：填写 SakuBot 地址、管理令牌和可选用户名，验证通过后保存。
+- **首次启动引导配置**：填写 SakuBot 地址、管理令牌和可选用户名，验证通过后询问是否允许实例访问此设备，再保存配置。
 - **默认持续对话**：使用 WebSocket（`https` → `wss`，`http` → `ws`），收到 `connected` 后才允许输入。
 - **无头模式**：`--headless` 对应一次性问答（HTTP POST + SSE），回答写入标准输出后退出。
 - 编译产物名为 `camellya`（Windows 下为 `camellya.exe`）。
@@ -31,6 +31,8 @@ camellya
 1. **SakuBot 地址**：例如 `https://bot.example.com` 或本机 `http://127.0.0.1:6190`。只接受 `http` / `https`，末尾斜杠会被去掉，反向代理的路径前缀会保留。
 2. **访问密钥**：SakuBot 控制台的管理令牌。在真实终端中输入不回显，程序自动添加 `Bearer ` 前缀。
 3. **用户名**：可选，在连接验证成功后询问。留空则不发送 `username` 字段；填写后每次提问都会携带。
+4. **该 SakuBot 实例能不能访问到此设备？(y/N)**：默认否。直接回车、输入 `n` 或其他非肯定内容都按否处理，此时不记录任何设备访问信息，后续请求也不会带扩展字段。只有明确输入 `y`、`yes` 或 `是` 才进入下一步。
+5. **Agent 如何访问到这台电脑（提示词）**：仅上一步明确回答是时询问，必须填写非空单行文本，例如 `通过 Tailscale SSH 访问 actre@100.64.0.10`。该提示词会记录到本地配置，用于之后每次提问的 `source_fields`。
 
 提交后会只读调用 `GET /api/conversation-sources` 验证连接：先检查响应为 JSON 且 `items` 是数组，再按 `id == "messaging.endpoint"` 查找会话端点。
 
@@ -51,11 +53,11 @@ camellya
 camellya --init
 ```
 
-重新填写并验证连接。只有新地址和令牌验证通过后才会更新保存；如果地址发生变化，新配置保存成功后会清理旧地址在凭据库中的令牌。配置损坏时也可以用 `--init` 覆盖修复。
+重新填写并验证连接，然后重新回答设备访问问题。如果这次选择否或直接回车，之前记录的设备访问提示会被清除，之后不再发送扩展字段。只有新地址和令牌验证通过后才会更新保存；如果地址发生变化，新配置保存成功后会清理旧地址在凭据库中的令牌。配置损坏时也可以用 `--init` 覆盖修复。
 
 ### 配置与密钥存放在哪里
 
-- **配置文件**：`<系统用户配置目录>/camellya/config.json`（Windows 通常为 `%APPDATA%\camellya\config.json`），只包含 `base_url` 和可选的 `username`，**不包含令牌**。设置环境变量 `CAMELLYA_CONFIG_DIR` 可覆盖配置目录。
+- **配置文件**：`<系统用户配置目录>/camellya/config.json`（Windows 通常为 `%APPDATA%\camellya\config.json`），只包含 `base_url`、可选的 `username` 和可选的 `device_access_hint`（设备访问提示），**不包含令牌**。设置环境变量 `CAMELLYA_CONFIG_DIR` 可覆盖配置目录。
 - **访问密钥**：保存在系统凭据库，服务名为 `camellya-cli`，账户名为规范化后的实例地址（按实例分别保存）。Windows 使用 Credential Manager，macOS 使用 Keychain，Linux 使用 Secret Service（需要可用的密钥环服务）。凭据库不可用时直接报错，不会退回到明文文件。
 - 令牌不会出现在 URL、命令行参数、标准输出、状态日志或配置文件中。
 
@@ -69,7 +71,7 @@ camellya
 
 - 握手成功后要等到收到 `connected` 才显示 `你> ` 输入提示并接受提问。
 - 输入问题回车发送；回答以 `助手> ` 前缀输出到标准输出，连接/处理状态、工具进度输出到标准错误。
-- 每次提问生成新的 `request_id`，并携带 `"source": "camellya-terminal-cli"`；配置了用户名时每条 `ask` 还携带 `username`。
+- 每次提问生成新的 `request_id`，并携带 `"source": "camellya-terminal-cli"`；配置了用户名时每条 `ask` 还携带 `username`；启用了设备访问时还携带 `source_fields`。
 - 输入 `/quit` 或 `/exit` 退出；如果还有已提交但未结束的问题，会等它们收尾后再退出。也可以按 `Ctrl+C` 立即断开。
 - 处于等待另一台设备（`waiting`）时暂停输入，`Ctrl+C` 会发送 `cancel_wait` 并退出。
 - 进行中收到 `draining` 时继续展示已有结果，但暂停发送新问题；`resumed` 后恢复。
@@ -95,12 +97,27 @@ camellya --headless "今天有什么安排？"
 - 响应流中断、服务端提前结束或返回 `disconnected` 而没有 `run.finished` 时，提示「结果未确认」并以非 0 退出。**不会自动重发问题**，请先查看网页历史。
 - 未初始化时无头模式不会弹出向导，而是提示先运行 `camellya --init`。
 
+## 设备访问扩展字段
+
+初始化时明确回答实例可以访问此设备并填写提示词后，**持续对话和无头模式的每次提问**都会在请求体中额外携带：
+
+```json
+"source_fields": {
+  "访问此设备的提示": "通过 Tailscale SSH 访问 actre@100.64.0.10",
+  "目录": "D:\\Projects\\camellya-cli"
+}
+```
+
+- `访问此设备的提示`：初始化时记录的单行提示词。
+- `目录`：发送该次提问时终端进程的实际工作目录（启动 `camellya` 或 `camellya --headless` 时所在的目录），在每次提问时读取；不是初始化时所在的目录，也不会预先写入配置文件。
+- 未启用设备访问（回答否、默认回车或旧配置没有该字段）时，请求中完全省略 `source_fields`。
+
 ## 第一版的边界
 
 - 纯行式交互，不提供全屏 TUI，也不做逐 token 草稿流式显示；每条 `message` 本身就是完整内容块。
 - 意外断线或业务关闭后不自动重连，也不会自动重发在途问题；需要重新运行 `camellya`。
 - 文本消息直接显示；图片、音频、视频和文件消息目前只显示类型、名称、MIME 和链接占位，不下载附件。
-- 不发送可选的 `source_fields`，也不支持自定义 `source`；两种运行模式分别使用固定的来源标识，用户名使用已配置的值。
+- `source_fields` 仅在启用设备访问时发送固定的「访问此设备的提示」和「目录」；不支持自定义其他来源字段或 `source`，两种运行模式分别使用固定的来源标识，用户名使用已配置的值。
 - 无头模式的问题通过命令行参数传入，不读取标准输入里的交互输入。
 
 ## TLS 与连接排查
@@ -122,7 +139,7 @@ cargo clippy --all-targets -- -D warnings
 | 文件 | 职责 |
 | --- | --- |
 | [src/main.rs](src/main.rs) | 命令行入口、首次启动流程与退出码 |
-| [src/config.rs](src/config.rs) | 地址/用户名规范化、ws(s) 地址推导、配置文件读写 |
+| [src/config.rs](src/config.rs) | 地址/用户名/设备访问提示规范化、当前目录读取、ws(s) 地址推导、配置文件读写 |
 | [src/credentials.rs](src/credentials.rs) | 系统凭据库中的令牌存取 |
 | [src/setup.rs](src/setup.rs) | 首次启动/`--init` 配置向导 |
 | [src/api.rs](src/api.rs) | 只读验证、单次询问（POST + SSE） |

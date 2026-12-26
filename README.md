@@ -103,6 +103,12 @@ camellya --headless "今天有什么安排？"
 - 不解析也不发送可选的 `source` / `source_fields`；只使用已配置的用户名。
 - 无头模式的问题通过命令行参数传入，不读取标准输入里的交互输入。
 
+## TLS 与连接排查
+
+- HTTPS / WSS 使用 `rustls` + `aws-lc-rs` 与系统原生根证书，不绕过证书校验。`aws-lc-rs` 默认优先提供混合后量子密钥交换组 `X25519MLKEM768`；部分实例的 TLS 端点只接受带该组的握手，旧版仅使用 `ring`（只提供经典组）会在握手阶段被重置，表现为「暂时无法连接实例」。
+- 设置环境变量 `CAMELLYA_DEBUG=1` 后，验证连接失败时会在标准错误额外输出底层请求错误（不包含访问密钥），便于区分 DNS、TCP、TLS 和代理问题。PowerShell 示例：`$env:CAMELLYA_DEBUG = '1'; .\camellya.exe --init`。
+- Windows 自带的 `curl.exe`（Schannel）可能尚未提供该混合后量子组，因此即使 `curl` 连接失败，也不代表实例不可达；可用 Git 自带的 OpenSSL `s_client -tls1_3` 对比验证。
+
 ## 开发与验证
 
 ```powershell

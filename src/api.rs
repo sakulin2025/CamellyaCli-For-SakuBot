@@ -102,7 +102,12 @@ pub async fn validate_connection(
         .await
     {
         Ok(response) => response,
-        Err(_) => return ValidationOutcome::Unreachable,
+        Err(err) => {
+            if std::env::var_os("CAMELLYA_DEBUG").is_some() {
+                eprintln!("[debug] validation request failed: {err:?}");
+            }
+            return ValidationOutcome::Unreachable;
+        }
     };
 
     match response.status().as_u16() {

@@ -132,9 +132,9 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // reqwest 与 tokio-tungstenite 共用 rustls；显式安装 ring provider，确保非 HTTP 请求也使用同一加密后端。
-    #[allow(deprecated)] // ring 是当前与 reqwest 共用的后端；仍然执行完整的证书与 TLS 校验。
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // reqwest 与 tokio-tungstenite 共用 rustls。使用 aws-lc-rs provider，
+    // 其默认密钥交换包含混合后量子组 X25519MLKEM768；只支持经典组的 ring 无法连接要求该组的实例。
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
     match run(cli).await {
@@ -143,5 +143,19 @@ async fn main() -> ExitCode {
             eprintln!("错误：{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 回归：实例的 TLS 端点可能只接受混合后量子组 X25519MLKEM768。
+    /// ring provider 只提供经典组，会在握手阶段被重置；aws-lc-rs 默认优先提供该混合组。
+    #[test]
+    fn tls_provider_prefers_hybrid_post_quantum_key_exchange() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

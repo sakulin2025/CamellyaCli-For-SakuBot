@@ -11,18 +11,21 @@
 
 ## 构建
 
-需要 Rust stable（本项目使用 Rust 2024 Edition 开发）。Windows 使用 MSVC 工具链。
+需要 Rust stable（本项目使用 Rust 2024 Edition 开发）。Windows 使用 MSVC 工具链；macOS 需要 Xcode Command Line Tools（如需编译 `aws-lc-sys`，可先执行 `xcode-select --install`，并确认 `cmake` 可用）。
 
-```powershell
+```sh
 cargo build --release
-# 产物：target\release\camellya.exe
+# macOS / Linux 产物：target/release/camellya
+# Windows 产物：target\release\camellya.exe
 ```
 
-调试构建产物为 `target\debug\camellya.exe`。也可以直接用 `cargo run -- <参数>`。
+调试构建产物为 `target/debug/camellya`（Windows 为 `target\debug\camellya.exe`）。也可以直接用 `cargo run -- <参数>`。macOS 下可直接运行 `./target/release/camellya`。
+
+`camellya --version` 输出的版本号后附带 UTC 编译时间，例如 `camellya 0.1.0 (built 2026-12-27T03:48:15Z)`；该时间由 `build.rs` 在编译时生成。
 
 ## 首次启动与配置
 
-```powershell
+```sh
 camellya
 ```
 
@@ -49,21 +52,21 @@ camellya
 
 ### 修改配置
 
-```powershell
+```sh
 camellya --init
 ```
 
-重新填写并验证连接，然后重新回答设备访问问题。如果这次选择否或直接回车，之前记录的设备访问提示会被清除，之后不再发送扩展字段。只有新地址和令牌验证通过后才会更新保存；如果地址发生变化，新配置保存成功后会清理旧地址在凭据库中的令牌。配置损坏时也可以用 `--init` 覆盖修复。
+重新填写并验证连接，然后重新回答设备访问问题。如果这次选择否或直接回车，之前记录的设备访问提示会被清除，之后不再发送扩展字段。只有新地址和令牌验证通过后才会更新保存；如果地址发生变化，新配置保存成功后会清理旧地址在凭据文件中的令牌。配置损坏时也可以用 `--init` 覆盖修复。
 
 ### 配置与密钥存放在哪里
 
-- **配置文件**：`<系统用户配置目录>/camellya/config.json`（Windows 通常为 `%APPDATA%\camellya\config.json`），只包含 `base_url`、可选的 `username` 和可选的 `device_access_hint`（设备访问提示），**不包含令牌**。设置环境变量 `CAMELLYA_CONFIG_DIR` 可覆盖配置目录。
-- **访问密钥**：保存在系统凭据库，服务名为 `camellya-cli`，账户名为规范化后的实例地址（按实例分别保存）。Windows 使用 Credential Manager，macOS 使用 Keychain，Linux 使用 Secret Service（需要可用的密钥环服务）。凭据库不可用时直接报错，不会退回到明文文件。
-- 令牌不会出现在 URL、命令行参数、标准输出、状态日志或配置文件中。
+- **配置文件**：`<系统用户配置目录>/camellya/config.json`（Windows 通常为 `%APPDATA%\camellya\config.json`，macOS 为 `~/Library/Application Support/camellya/config.json`，Linux 通常为 `~/.config/camellya/config.json`），只包含 `base_url`、可选的 `username` 和可选的 `device_access_hint`（设备访问提示），**不包含令牌**。设置环境变量 `CAMELLYA_CONFIG_DIR` 可覆盖配置目录。
+- **访问密钥**：保存在同一配置目录下的 `credentials.json`（macOS 为 `~/Library/Application Support/camellya/credentials.json`），按规范化后的实例地址分别保存，不同实例互不覆盖。文件采用原子写入；Unix 下权限为 `0600`，仅当前用户可读写。不依赖系统钥匙串或 Credential Manager；凭据文件不可用或损坏时会直接报错，不会退回到 `config.json`。
+- 令牌以明文保存在仅当前用户可读写的凭据文件中，不会出现在 URL、命令行参数、标准输出、状态日志或 `config.json` 中。请妥善保护当前用户账户、备份和同步目录。
 
 ## 持续对话（默认，WebSocket）
 
-```powershell
+```sh
 camellya
 ```
 
@@ -84,7 +87,7 @@ camellya
 
 先完成过一次初始化，然后：
 
-```powershell
+```sh
 camellya --headless "今天有什么安排？"
 ```
 
@@ -108,6 +111,8 @@ camellya --headless "今天有什么安排？"
 }
 ```
 
+macOS / Linux 下该字段是类似 `/Users/you/projects/camellya-cli` 的实际工作目录。
+
 - `访问此设备的提示`：初始化时记录的单行提示词。
 - `目录`：发送该次提问时终端进程的实际工作目录（启动 `camellya` 或 `camellya --headless` 时所在的目录），在每次提问时读取；不是初始化时所在的目录，也不会预先写入配置文件。
 - 未启用设备访问（回答否、默认回车或旧配置没有该字段）时，请求中完全省略 `source_fields`。
@@ -123,12 +128,12 @@ camellya --headless "今天有什么安排？"
 ## TLS 与连接排查
 
 - HTTPS / WSS 使用 `rustls` + `aws-lc-rs` 与系统原生根证书，不绕过证书校验。`aws-lc-rs` 默认优先提供混合后量子密钥交换组 `X25519MLKEM768`；部分实例的 TLS 端点只接受带该组的握手，旧版仅使用 `ring`（只提供经典组）会在握手阶段被重置，表现为「暂时无法连接实例」。
-- 设置环境变量 `CAMELLYA_DEBUG=1` 后，验证连接失败时会在标准错误额外输出底层请求错误（不包含访问密钥），便于区分 DNS、TCP、TLS 和代理问题。PowerShell 示例：`$env:CAMELLYA_DEBUG = '1'; .\camellya.exe --init`。
+- 设置环境变量 `CAMELLYA_DEBUG=1` 后，验证连接失败时会在标准错误额外输出底层请求错误（不包含访问密钥），便于区分 DNS、TCP、TLS 和代理问题。macOS / Linux 示例：`CAMELLYA_DEBUG=1 ./camellya --init`；PowerShell 示例：`$env:CAMELLYA_DEBUG = '1'; .\camellya.exe --init`。
 - Windows 自带的 `curl.exe`（Schannel）可能尚未提供该混合后量子组，因此即使 `curl` 连接失败，也不代表实例不可达；可用 Git 自带的 OpenSSL `s_client -tls1_3` 对比验证。
 
 ## 开发与验证
 
-```powershell
+```sh
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -140,7 +145,7 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- |
 | [src/main.rs](src/main.rs) | 命令行入口、首次启动流程与退出码 |
 | [src/config.rs](src/config.rs) | 地址/用户名/设备访问提示规范化、当前目录读取、ws(s) 地址推导、配置文件读写 |
-| [src/credentials.rs](src/credentials.rs) | 系统凭据库中的令牌存取 |
+| [src/credentials.rs](src/credentials.rs) | 本地凭据文件中的令牌存取 |
 | [src/setup.rs](src/setup.rs) | 首次启动/`--init` 配置向导 |
 | [src/api.rs](src/api.rs) | 只读验证、单次询问（POST + SSE） |
 | [src/sse.rs](src/sse.rs) | 增量 SSE 解析器 |

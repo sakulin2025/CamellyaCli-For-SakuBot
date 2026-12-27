@@ -7,16 +7,23 @@ mod setup;
 mod sse;
 
 use clap::Parser;
-use credentials::{CredentialStore, KeyringStore};
+use credentials::{CredentialStore, FileCredentialStore};
 use setup::{Prompter, is_yes};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (built ",
+    env!("CAMELLYA_BUILD_TIME"),
+    ")"
+);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "camellya",
-    version,
+    version = VERSION,
     about = "camellya —— SakuBot 会话端点终端客户端（持续对话 / 无头单次问答）"
 )]
 struct Cli {
@@ -31,7 +38,7 @@ struct Cli {
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {
     let config_path: PathBuf = config::config_path()?;
-    let store = KeyringStore;
+    let store = FileCredentialStore::from_config_path(&config_path);
     let client = api::build_http_client()?;
 
     if cli.init {
@@ -93,7 +100,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         }
     };
 
-    // 令牌从系统凭据库读取，以配置中的规范化实例地址为账户；绝不从 URL 或配置文件读取。
+    // 令牌从本地凭据文件读取，以配置中的规范化实例地址为账户；绝不从 URL 或配置文件读取。
     let token = store.get_token(&config.base_url)?;
 
     if let Some(question) = cli.headless {
@@ -141,8 +148,17 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::VERSION;
+
     /// 回归：实例的 TLS 端点可能只接受混合后量子组 X25519MLKEM768。
     /// ring provider 只提供经典组，会在握手阶段被重置；aws-lc-rs 默认优先提供该混合组。
+    #[test]
+    fn version_includes_compile_time() {
+        assert!(VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(VERSION.contains(" (built "));
+        assert!(VERSION.ends_with("Z)"));
+    }
+
     #[test]
     fn tls_provider_prefers_hybrid_post_quantum_key_exchange() {
         let provider = rustls::crypto::aws_lc_rs::default_provider();

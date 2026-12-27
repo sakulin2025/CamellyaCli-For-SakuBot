@@ -155,7 +155,7 @@ fn prompt_device_access(prompter: &mut dyn Prompter) -> Result<Option<String>, S
 
 /// 运行向导：填写地址、令牌、只读验证、可选用户名 → 可选设备访问记录 → 保存。
 ///
-/// 令牌先写入系统凭据库（以规范化后的实例地址为账户），再把不含密钥的配置写入磁盘。
+/// 令牌先写入本地凭据文件（以规范化后的实例地址为账户），再把不含密钥的配置写入磁盘。
 /// 重配置到新地址时，仅在新配置保存成功后才清理旧地址的令牌。
 pub async fn run_setup(
     client: &Client,
@@ -165,7 +165,7 @@ pub async fn run_setup(
     prompter: &mut dyn Prompter,
 ) -> Result<SetupSuccess, String> {
     println!("—— SakuBot 连接初始化 ——");
-    println!("访问密钥仅保存在系统凭据库，不会写入配置文件。");
+    println!("访问密钥仅保存在本地凭据文件，不会写入配置文件。");
 
     let address = loop {
         let input = prompter.line("SakuBot 地址（例如 https://bot.example.com）：")?;

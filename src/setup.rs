@@ -190,80 +190,109 @@ fn prompt_device_access(
     }
 }
 
-/// 修改已验证可连接的现有配置。各字段的「置空则不修改」只保留原值，不会把空值写入配置。
+/// 已验证可连接的现有配置，以及本次是否修改连接配置（地址、访问密钥）。
+struct ConnectionEdit<'a> {
+    existing: &'a AppConfig,
+    existing_token: &'a str,
+    existing_state: EndpointState,
+    modify_connection: bool,
+}
+
+/// 修改已验证可连接的现有配置。
+///
+/// `modify_connection` 为否时跳过连接配置（地址、访问密钥），但仍允许修改提示配置
+/// （用户名、设备访问提示词）；提示配置全部置空时保留原值，不写入任何文件。
 ///
 /// 安全约束：如果地址发生变化，不能把旧地址的访问密钥发给新地址；此时必须输入新令牌并重新验证。
 async fn modify_existing(
     client: &Client,
     store: &dyn CredentialStore,
     config_path: &Path,
-    existing: &AppConfig,
-    existing_token: &str,
-    existing_state: EndpointState,
+    edit: ConnectionEdit<'_>,
     prompter: &mut dyn Prompter,
 ) -> Result<SetupSuccess, String> {
-    let address = loop {
-        let prompt = format!(
-            "SakuBot 实例地址（当前：{}，置空则不修改）：",
-            existing.base_url
-        );
-        let input = prompter.line(&prompt)?;
-        if input.trim().is_empty() {
-            break existing.base_url.clone();
-        }
-        match normalize_base_url(&input) {
-            Ok(address) => break address,
-            Err(err) => println!("{err}"),
-        }
-    };
-
-    let (token, state) = loop {
-        let token_prompt = if address == existing.base_url {
-            "访问密钥（置空则不修改）："
-        } else {
-            "访问密钥（地址已变更，请输入新地址的访问密钥）："
+    let ConnectionEdit {
+        existing,
+        existing_token,
+        existing_state,
+        modify_connection,
+    } = edit;
+    let (address, token, state) = if modify_connection {
+        let address = loop {
+            let prompt = format!(
+                "SakuBot 实例地址（当前：{}，置空则不修改）：",
+                existing.base_url
+            );
+            let input = prompter.line(&prompt)?;
+            if input.trim().is_empty() {
+                break existing.base_url.clone();
+            }
+            match normalize_base_url(&input) {
+                Ok(address) => break address,
+                Err(err) => println!("{err}"),
+            }
         };
-        let input = prompter.secret(token_prompt)?;
-        let token = input.trim().to_string();
-        if token.is_empty() {
-            if address == existing.base_url {
-                break (existing_token.to_string(), existing_state.clone());
-            }
-            println!("地址已变更，不能沿用旧地址的访问密钥，请输入新地址的访问密钥。");
-            continue;
-        }
-        if let Err(err) = api::authorization_header(&token) {
-            println!("{err} 请重新输入。");
-            continue;
-        }
-        if address == existing.base_url && token == existing_token {
-            break (token, existing_state.clone());
-        }
 
-        print!("正在验证连接…");
-        let _ = io::stdout().flush();
-        let outcome = api::validate_connection(client, &address, &token).await;
-        println!();
-        match outcome {
-            ValidationOutcome::Ready(state) => {
-                println!("{}", describe_endpoint_state(&state));
-                break (token, state);
+        let (token, state) = loop {
+            let token_prompt = if address == existing.base_url {
+                "访问密钥（置空则不修改）："
+            } else {
+                "访问密钥（地址已变更，请输入新地址的访问密钥）："
+            };
+            let input = prompter.secret(token_prompt)?;
+            let token = input.trim().to_string();
+            if token.is_empty() {
+                if address == existing.base_url {
+                    break (existing_token.to_string(), existing_state.clone());
+                }
+                println!("地址已变更，不能沿用旧地址的访问密钥，请输入新地址的访问密钥。");
+                continue;
             }
-            ValidationOutcome::InvalidToken => {
-                println!("验证失败：{}", describe_validation_failure(&outcome));
-                // 地址不变，只重新输入并验证令牌；此时置空会保留原令牌。
+            if let Err(err) = api::authorization_header(&token) {
+                println!("{err} 请重新输入。");
+                continue;
             }
-            other => {
-                println!("验证失败：{}", describe_validation_failure(&other));
-                return Err("连接验证未通过，原配置未修改。".to_string());
+            if address == existing.base_url && token == existing_token {
+                break (token, existing_state.clone());
             }
-        }
+
+            print!("正在验证连接…");
+            let _ = io::stdout().flush();
+            let outcome = api::validate_connection(client, &address, &token).await;
+            println!();
+            match outcome {
+                ValidationOutcome::Ready(state) => {
+                    println!("{}", describe_endpoint_state(&state));
+                    break (token, state);
+                }
+                ValidationOutcome::InvalidToken => {
+                    println!("验证失败：{}", describe_validation_failure(&outcome));
+                    // 地址不变，只重新输入并验证令牌；此时置空会保留原令牌。
+                }
+                other => {
+                    println!("验证失败：{}", describe_validation_failure(&other));
+                    return Err("连接验证未通过，原配置未修改。".to_string());
+                }
+            }
+        };
+        (address, token, state)
+    } else {
+        // 不修改连接配置：完全跳过地址和访问密钥提示，沿用已验证的地址、密钥和连接状态。
+        (
+            existing.base_url.clone(),
+            existing_token.to_string(),
+            existing_state.clone(),
+        )
     };
 
     let current_username = existing.username.as_deref().unwrap_or("未设置");
     let username = loop {
         let prompt = format!("用户名（当前：{current_username}，置空则不修改）：");
-        let input = prompter.line(&prompt)?;
+        let input = match prompter.line(&prompt) {
+            Ok(input) => input,
+            Err(err) if err == INPUT_ENDED_MESSAGE => break existing.username.clone(),
+            Err(err) => return Err(err),
+        };
         if input.trim().is_empty() {
             break existing.username.clone();
         }
@@ -336,20 +365,17 @@ pub async fn run_setup(
                     Err(err) if err == INPUT_ENDED_MESSAGE => false,
                     Err(err) => return Err(err),
                 };
-                if !modify {
-                    return Ok(SetupSuccess {
-                        config: old.clone(),
-                        endpoint: state,
-                        changed: false,
-                    });
-                }
+                // 不修改连接配置时仍继续询问提示配置（用户名、设备访问提示词），不是直接退出。
                 return modify_existing(
                     client,
                     store,
                     config_path,
-                    old,
-                    &old_token,
-                    state,
+                    ConnectionEdit {
+                        existing: old,
+                        existing_token: &old_token,
+                        existing_state: state,
+                        modify_connection: modify,
+                    },
                     prompter,
                 )
                 .await;

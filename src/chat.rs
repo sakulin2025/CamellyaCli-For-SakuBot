@@ -103,7 +103,7 @@ impl ChatState {
             && !self.prompt_visible
             && self.is_idle()
         {
-            print!("你> ");
+            print!("{}", input_prompt(self.username.as_deref()));
             let _ = io::stdout().flush();
             self.prompt_visible = true;
         }
@@ -344,6 +344,14 @@ fn assistant_prefix(event: &Value) -> String {
     }
 }
 
+/// 输入提示：配置了非空用户名时显示 `{用户名}> `，否则沿用 `你> `。
+fn input_prompt(username: Option<&str>) -> String {
+    match username.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name}> "),
+        None => "你> ".to_string(),
+    }
+}
+
 fn parse_event_text(text: &str) -> Option<Value> {
     let value = serde_json::from_str::<Value>(text).ok()?;
     value.get("type").and_then(Value::as_str)?;
@@ -560,6 +568,16 @@ mod tests {
         ] {
             assert_eq!(assistant_prefix(&event), "助手> ", "event: {event}");
         }
+    }
+
+    #[test]
+    fn input_prompt_uses_username_when_provided() {
+        assert_eq!(input_prompt(Some("小林")), "小林> ");
+        assert_eq!(input_prompt(Some("sakulin")), "sakulin> ");
+        assert_eq!(input_prompt(Some("  小林  ")), "小林> ");
+        assert_eq!(input_prompt(None), "你> ");
+        assert_eq!(input_prompt(Some("")), "你> ");
+        assert_eq!(input_prompt(Some("   ")), "你> ");
     }
 
     #[test]

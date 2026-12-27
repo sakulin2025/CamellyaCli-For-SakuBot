@@ -4,7 +4,8 @@ use crate::api::authorization_header;
 use crate::config::{self, AppConfig};
 use crate::protocol::{
     DeviceAccess, RunStatus, SOURCE_CONTINUOUS, build_ask_payload, describe_disconnect_reason,
-    describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
+    describe_protocol_error, event_type, format_message_event, persona_display_name,
+    validate_outgoing_text,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -108,13 +109,13 @@ impl ChatState {
         }
     }
 
-    fn print_assistant(&mut self, text: &str) {
+    fn print_assistant(&mut self, text: &str, prefix: &str) {
         if text.is_empty() {
             return;
         }
         self.clear_prompt_line();
         let mut out = io::stdout().lock();
-        let _ = out.write_all("助手> ".as_bytes());
+        let _ = out.write_all(prefix.as_bytes());
         let _ = out.write_all(text.as_bytes());
         if !text.ends_with('\n') {
             let _ = out.write_all(b"\n");
@@ -210,7 +211,8 @@ impl ChatState {
             }
             Some("message") => {
                 if let Some(text) = format_message_event(event, &mut self.seen_parts) {
-                    self.print_assistant(&text);
+                    let prefix = assistant_prefix(event);
+                    self.print_assistant(&text, &prefix);
                 }
             }
             Some("error") => {
@@ -342,6 +344,15 @@ fn tool_label(event: &Value, labels: &HashMap<String, String>) -> String {
     match call_id {
         Some(id) if !id.is_empty() => id.to_string(),
         _ => "工具".to_string(),
+    }
+}
+
+/// 回复前缀优先使用 `message` 顶层的人格显示名称（例如 `默认人格> `）。
+/// 字段缺失或为空时沿用原来的 `助手> `，兼容旧实例。
+fn assistant_prefix(event: &Value) -> String {
+    match persona_display_name(event) {
+        Some(name) => format!("{name}> "),
+        None => "助手> ".to_string(),
     }
 }
 
@@ -544,6 +555,28 @@ mod tests {
         assert!(parse_event_text("{\"type\":\"connected\"}").is_some());
         assert!(parse_event_text("not json").is_none());
         assert!(parse_event_text("{\"seq\":1}").is_none());
+    }
+
+    #[test]
+    fn assistant_prefix_uses_persona_name_and_falls_back_to_default() {
+        let named = json!({
+            "type": "message",
+            "persona_id": "default",
+            "persona_name": "默认人格",
+            "persona_avatar": "/api/personas/default/avatar/0123456789abcdef01234567",
+            "content": {"type": "text", "text": "上午有一次组会。"}
+        });
+        assert_eq!(assistant_prefix(&named), "默认人格> ");
+
+        // 无对应人格、字段为空或旧版事件不包含该字段时保留原来的称呼。
+        for event in [
+            json!({"type": "message", "persona_name": ""}),
+            json!({"type": "message", "persona_name": "   "}),
+            json!({"type": "message", "persona_name": null}),
+            json!({"type": "message", "content": {"type": "text", "text": "旧版事件"}}),
+        ] {
+            assert_eq!(assistant_prefix(&event), "助手> ", "event: {event}");
+        }
     }
 
     #[test]

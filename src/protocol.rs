@@ -53,6 +53,21 @@ pub fn event_type(event: &Value) -> Option<&str> {
     event.get("type").and_then(Value::as_str)
 }
 
+/// 读取事件顶层的 `persona_name`，作为该条回复的显示名称。
+///
+/// 字段缺失、不是字符串、为空或只有空白时返回 `None`，由调用方回退到默认称呼。
+/// 换行等控制字符会折叠为空格，保证称呼始终只占一行前缀。
+pub fn persona_display_name(event: &Value) -> Option<String> {
+    let raw = event.get("persona_name").and_then(Value::as_str)?;
+    let normalized = raw.replace(['\r', '\n'], " ");
+    let name = normalized.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 pub fn validate_outgoing_text(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("问题不能为空。".to_string());
@@ -253,6 +268,38 @@ mod tests {
         assert!(validate_outgoing_text(&limit).is_ok());
         let too_long = "好".repeat(MAX_TEXT_CHARS + 1);
         assert!(validate_outgoing_text(&too_long).is_err());
+    }
+
+    #[test]
+    fn persona_display_name_reads_top_level_name_and_handles_empty_values() {
+        let event = json!({
+            "type": "message",
+            "persona_id": "default",
+            "persona_name": "默认人格",
+            "persona_avatar": "/api/personas/default/avatar/0123456789abcdef01234567",
+            "content": {"type": "text", "text": "你好"}
+        });
+        assert_eq!(persona_display_name(&event).as_deref(), Some("默认人格"));
+
+        // 无对应人格时字段为空字符串；缺失、null、纯空白或非字符串同样回退。
+        for event in [
+            json!({"persona_name": ""}),
+            json!({"persona_name": "   "}),
+            json!({"persona_name": null}),
+            json!({"persona_name": 123}),
+            json!({"type": "message", "content": {"type": "text", "text": "旧版事件"}}),
+        ] {
+            assert_eq!(persona_display_name(&event), None, "event: {event}");
+        }
+
+        assert_eq!(
+            persona_display_name(&json!({"persona_name": "  默认人格  "})).as_deref(),
+            Some("默认人格")
+        );
+        assert_eq!(
+            persona_display_name(&json!({"persona_name": "默认\n人格"})).as_deref(),
+            Some("默认 人格")
+        );
     }
 
     #[test]

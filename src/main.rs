@@ -31,7 +31,7 @@ struct Cli {
     #[arg(long, value_name = "问题", conflicts_with = "init")]
     headless: Option<String>,
 
-    /// 重新运行初始化向导：验证地址、访问密钥和用户名并保存配置
+    /// 初始化或修改连接配置：先验证现有配置是否可连接，再按需修改
     #[arg(long)]
     init: bool,
 }
@@ -51,7 +51,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         };
         let mut prompter = setup::ConsolePrompter::new();
-        setup::run_setup(
+        let result = setup::run_setup(
             &client,
             &store,
             &config_path,
@@ -59,9 +59,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             &mut prompter,
         )
         .await?;
-        println!(
-            "配置已保存。运行 `camellya` 开始持续对话，或运行 `camellya --headless \"问题\"` 进行单次询问。"
-        );
+        if result.changed {
+            println!(
+                "配置已保存。运行 `camellya` 开始持续对话，或运行 `camellya --headless \"问题\"` 进行单次询问。"
+            );
+        } else {
+            println!("当前配置未修改。");
+        }
         return Ok(ExitCode::SUCCESS);
     }
 

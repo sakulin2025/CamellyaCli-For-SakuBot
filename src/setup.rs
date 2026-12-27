@@ -80,6 +80,8 @@ impl Prompter for ConsolePrompter {
 pub struct SetupSuccess {
     pub config: AppConfig,
     pub endpoint: EndpointState,
+    /// 是否实际保存了新的配置或凭据；保留现有配置时为 `false`。
+    pub changed: bool,
 }
 
 pub fn describe_endpoint_state(state: &EndpointState) -> String {
@@ -128,29 +130,181 @@ pub fn is_yes(answer: &str) -> bool {
     )
 }
 
-/// 初始化末尾的设备访问记录。
+/// 初始化末尾（或修改现有配置时）的设备访问记录。
 ///
-/// 先询问实例能否访问此设备，默认否（直接回车、EOF 或非肯定回答都不记录任何内容）。
-/// 只有明确回答是，才继续询问并记录 Agent 访问这台电脑的提示词；提示词必须非空且为单行。
-fn prompt_device_access(prompter: &mut dyn Prompter) -> Result<Option<String>, String> {
-    let answer = match prompter.line("该 SakuBot 实例能不能访问到此设备？(y/N)：") {
-        Ok(answer) => answer,
-        // 非交互输入在默认答案处结束，等价于直接回车选择 N；其他 IO 错误仍向上传递。
-        Err(err) if err == INPUT_ENDED_MESSAGE => return Ok(None),
+/// - 原先未启用：默认否（直接回车、EOF 或非肯定回答都不记录）。明确回答是后必须填写非空单行提示词。
+/// - 原先已启用：默认保留（直接回车、EOF 或非否定回答继续启用）；只有明确回答否才清除。
+///   继续启用时，提示词留空或 EOF 都表示保留原提示词，输入新值才覆盖。
+fn prompt_device_access(
+    prompter: &mut dyn Prompter,
+    existing_hint: Option<&str>,
+) -> Result<Option<String>, String> {
+    let already_enabled = existing_hint.is_some();
+    let question = if already_enabled {
+        "该 SakuBot 实例能不能访问到此设备？(Y/n)："
+    } else {
+        "该 SakuBot 实例能不能访问到此设备？(y/N)："
+    };
+    let answer = match prompter.line(question) {
+        Ok(answer) => Some(answer),
+        // 非交互输入在默认答案处结束：原先未启用按 N，原先已启用按 Y 保留。
+        Err(err) if err == INPUT_ENDED_MESSAGE => None,
         Err(err) => return Err(err),
     };
-    if !is_yes(&answer) {
+
+    let wants_access = match answer.as_deref() {
+        None => already_enabled,
+        Some(answer) if already_enabled => !matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "n" | "no" | "否"
+        ),
+        Some(answer) => is_yes(answer),
+    };
+    if !wants_access {
         return Ok(None);
     }
 
-    loop {
-        let input = prompter.line("Agent 如何访问到这台电脑（提示词）：")?;
-        match normalize_device_access_hint(&input) {
-            Ok(Some(hint)) => return Ok(Some(hint)),
-            Ok(None) => println!("访问提示不能为空，请描述 Agent 如何访问到这台电脑。"),
+    match existing_hint {
+        Some(existing) => loop {
+            let input = match prompter.line("Agent 如何访问到这台电脑（提示词，置空则不修改）：")
+            {
+                Ok(input) => input,
+                // 修改时在提示词处结束输入，按置空处理，保留已有提示。
+                Err(err) if err == INPUT_ENDED_MESSAGE => return Ok(Some(existing.to_string())),
+                Err(err) => return Err(err),
+            };
+            match normalize_device_access_hint(&input) {
+                Ok(None) => return Ok(Some(existing.to_string())),
+                Ok(Some(hint)) => return Ok(Some(hint)),
+                Err(err) => println!("{err}"),
+            }
+        },
+        None => loop {
+            let input = prompter.line("Agent 如何访问到这台电脑（提示词）：")?;
+            match normalize_device_access_hint(&input) {
+                Ok(Some(hint)) => return Ok(Some(hint)),
+                Ok(None) => println!("访问提示不能为空，请描述 Agent 如何访问到这台电脑。"),
+                Err(err) => println!("{err}"),
+            }
+        },
+    }
+}
+
+/// 修改已验证可连接的现有配置。各字段的「置空则不修改」只保留原值，不会把空值写入配置。
+///
+/// 安全约束：如果地址发生变化，不能把旧地址的访问密钥发给新地址；此时必须输入新令牌并重新验证。
+async fn modify_existing(
+    client: &Client,
+    store: &dyn CredentialStore,
+    config_path: &Path,
+    existing: &AppConfig,
+    existing_token: &str,
+    existing_state: EndpointState,
+    prompter: &mut dyn Prompter,
+) -> Result<SetupSuccess, String> {
+    let address = loop {
+        let prompt = format!(
+            "SakuBot 实例地址（当前：{}，置空则不修改）：",
+            existing.base_url
+        );
+        let input = prompter.line(&prompt)?;
+        if input.trim().is_empty() {
+            break existing.base_url.clone();
+        }
+        match normalize_base_url(&input) {
+            Ok(address) => break address,
             Err(err) => println!("{err}"),
         }
+    };
+
+    let (token, state) = loop {
+        let token_prompt = if address == existing.base_url {
+            "访问密钥（置空则不修改）："
+        } else {
+            "访问密钥（地址已变更，请输入新地址的访问密钥）："
+        };
+        let input = prompter.secret(token_prompt)?;
+        let token = input.trim().to_string();
+        if token.is_empty() {
+            if address == existing.base_url {
+                break (existing_token.to_string(), existing_state.clone());
+            }
+            println!("地址已变更，不能沿用旧地址的访问密钥，请输入新地址的访问密钥。");
+            continue;
+        }
+        if let Err(err) = api::authorization_header(&token) {
+            println!("{err} 请重新输入。");
+            continue;
+        }
+        if address == existing.base_url && token == existing_token {
+            break (token, existing_state.clone());
+        }
+
+        print!("正在验证连接…");
+        let _ = io::stdout().flush();
+        let outcome = api::validate_connection(client, &address, &token).await;
+        println!();
+        match outcome {
+            ValidationOutcome::Ready(state) => {
+                println!("{}", describe_endpoint_state(&state));
+                break (token, state);
+            }
+            ValidationOutcome::InvalidToken => {
+                println!("验证失败：{}", describe_validation_failure(&outcome));
+                // 地址不变，只重新输入并验证令牌；此时置空会保留原令牌。
+            }
+            other => {
+                println!("验证失败：{}", describe_validation_failure(&other));
+                return Err("连接验证未通过，原配置未修改。".to_string());
+            }
+        }
+    };
+
+    let current_username = existing.username.as_deref().unwrap_or("未设置");
+    let username = loop {
+        let prompt = format!("用户名（当前：{current_username}，置空则不修改）：");
+        let input = prompter.line(&prompt)?;
+        if input.trim().is_empty() {
+            break existing.username.clone();
+        }
+        match normalize_username(&input) {
+            Ok(username) => break username,
+            Err(err) => println!("{err}"),
+        }
+    };
+
+    let address_changed = address != existing.base_url;
+    let mut config = AppConfig::new(address, username);
+    // 更换实例地址时不沿用旧实例的设备访问提示，避免把本机访问方式带给另一个实例；
+    // 新地址默认不启用，只有用户明确回答是才重新填写。
+    let reusable_hint = if address_changed {
+        None
+    } else {
+        existing.device_access_hint.as_deref()
+    };
+    config.device_access_hint = prompt_device_access(prompter, reusable_hint)?;
+
+    let token_changed = token != existing_token;
+    if address_changed || token_changed {
+        store.set_token(&config.base_url, &token)?;
     }
+    let config_changed = &config != existing;
+    if config_changed && let Err(err) = save_config_to(config_path, &config) {
+        if address_changed {
+            let _ = store.delete_token(&config.base_url);
+        }
+        return Err(err);
+    }
+    if address_changed && let Err(err) = store.delete_token(&existing.base_url) {
+        println!("提示：{err} 可稍后手动清理旧凭据。");
+    }
+
+    let changed = address_changed || token_changed || config_changed;
+    Ok(SetupSuccess {
+        config,
+        endpoint: state,
+        changed,
+    })
 }
 
 /// 运行向导：填写地址、令牌、只读验证、可选用户名 → 可选设备访问记录 → 保存。
@@ -165,10 +319,47 @@ pub async fn run_setup(
     prompter: &mut dyn Prompter,
 ) -> Result<SetupSuccess, String> {
     println!("—— SakuBot 连接初始化 ——");
-    println!("访问密钥仅保存在本地凭据文件，不会写入配置文件。");
+
+    // 先只读验证现有配置；只有确实可连接时才询问是否修改，避免用失效配置误导用户。
+    if let Some(old) = existing
+        && let Ok(old_token) = store.get_token(&old.base_url)
+    {
+        print!("正在验证当前配置…");
+        let _ = io::stdout().flush();
+        let outcome = api::validate_connection(client, &old.base_url, &old_token).await;
+        println!();
+        match outcome {
+            ValidationOutcome::Ready(state) => {
+                println!("当前配置可连接：{}", old.base_url);
+                let modify = match prompter.line("是否修改连接配置？(y/N)：") {
+                    Ok(answer) => is_yes(&answer),
+                    Err(err) if err == INPUT_ENDED_MESSAGE => false,
+                    Err(err) => return Err(err),
+                };
+                if !modify {
+                    return Ok(SetupSuccess {
+                        config: old.clone(),
+                        endpoint: state,
+                        changed: false,
+                    });
+                }
+                return modify_existing(
+                    client,
+                    store,
+                    config_path,
+                    old,
+                    &old_token,
+                    state,
+                    prompter,
+                )
+                .await;
+            }
+            _ => println!("当前配置不可用，继续完整初始化。"),
+        }
+    }
 
     let address = loop {
-        let input = prompter.line("SakuBot 地址（例如 https://bot.example.com）：")?;
+        let input = prompter.line("SakuBot 实例地址：")?;
         match normalize_base_url(&input) {
             Ok(address) => break address,
             Err(err) => println!("{err}"),
@@ -176,7 +367,7 @@ pub async fn run_setup(
     };
     loop {
         let token = loop {
-            let input = prompter.secret("访问密钥（管理令牌，输入时不回显）：")?;
+            let input = prompter.secret("访问密钥：")?;
             let token = input.trim().to_string();
             match api::authorization_header(&token) {
                 Ok(_) => break token,
@@ -202,7 +393,7 @@ pub async fn run_setup(
                     }
                 };
                 let mut config = AppConfig::new(address.clone(), username.clone());
-                config.device_access_hint = prompt_device_access(prompter)?;
+                config.device_access_hint = prompt_device_access(prompter, None)?;
 
                 store.set_token(&config.base_url, &token)?;
                 if let Err(err) = save_config_to(config_path, &config) {
@@ -223,6 +414,7 @@ pub async fn run_setup(
                 return Ok(SetupSuccess {
                     config,
                     endpoint: state,
+                    changed: true,
                 });
             }
             ValidationOutcome::InvalidToken => {
@@ -318,7 +510,7 @@ mod tests {
     fn device_access_is_not_recorded_when_answer_is_no_or_missing() {
         for answers in [&[][..], &[""], &["n"], &["N"], &["不确定"]] {
             let mut prompter = ScriptedPrompter::new(answers);
-            let hint = prompt_device_access(&mut prompter).unwrap();
+            let hint = prompt_device_access(&mut prompter, None).unwrap();
             assert_eq!(hint, None);
             // 只问了第一个问题；默认否时绝不进入提示词步骤。
             assert_eq!(prompter.prompts.len(), 1);
@@ -334,7 +526,7 @@ mod tests {
             "   ",
             "  通过 Tailscale SSH 访问 actre@100.64.0.10  ",
         ]);
-        let hint = prompt_device_access(&mut prompter).unwrap();
+        let hint = prompt_device_access(&mut prompter, None).unwrap();
         assert_eq!(
             hint.as_deref(),
             Some("通过 Tailscale SSH 访问 actre@100.64.0.10")
@@ -343,6 +535,44 @@ mod tests {
         assert_eq!(prompter.prompts[1], "Agent 如何访问到这台电脑（提示词）：");
 
         let mut eof_after_yes = ScriptedPrompter::new(&["y"]);
-        assert!(prompt_device_access(&mut eof_after_yes).is_err());
+        assert!(prompt_device_access(&mut eof_after_yes, None).is_err());
+    }
+
+    #[test]
+    fn existing_device_access_is_kept_by_default_and_cleared_only_explicitly() {
+        let existing = "通过 SSH 访问 actre@192.168.1.10";
+        // 直接回车、EOF、继续启用但提示词留空或 EOF：都保留原提示。
+        for answers in [&[][..], &[""], &["Y"], &["y", ""], &["y", "   "]] {
+            let mut prompter = ScriptedPrompter::new(answers);
+            let hint = prompt_device_access(&mut prompter, Some(existing)).unwrap();
+            assert_eq!(hint.as_deref(), Some(existing), "answers: {answers:?}");
+        }
+        let mut prompter = ScriptedPrompter::new(&[]);
+        prompt_device_access(&mut prompter, Some(existing)).unwrap();
+        assert_eq!(prompter.prompts.len(), 2);
+        assert!(prompter.prompts[0].contains("(Y/n)"));
+        assert_eq!(
+            prompter.prompts[1],
+            "Agent 如何访问到这台电脑（提示词，置空则不修改）："
+        );
+
+        // 输入新值则覆盖旧提示。
+        let mut changed = ScriptedPrompter::new(&["y", "  改用 Tailscale SSH 访问  "]);
+        assert_eq!(
+            prompt_device_access(&mut changed, Some(existing))
+                .unwrap()
+                .as_deref(),
+            Some("改用 Tailscale SSH 访问")
+        );
+
+        // 只有明确否定才清除；清除时不再询问新提示词。
+        for answers in [&["n"][..], &["N"], &["no"], &["否"]] {
+            let mut prompter = ScriptedPrompter::new(answers);
+            assert_eq!(
+                prompt_device_access(&mut prompter, Some(existing)).unwrap(),
+                None
+            );
+            assert_eq!(prompter.prompts.len(), 1);
+        }
     }
 }

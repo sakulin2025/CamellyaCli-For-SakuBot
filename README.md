@@ -72,13 +72,13 @@ camellya
 
 启动后程序把基础地址的协议替换为 WebSocket 协议并追加 `/api/conversation/ws`，在握手请求头中携带 `Authorization: Bearer <令牌>`。
 
-- 握手成功后要等到收到 `connected` 才显示 `你> ` 输入提示并接受提问。
-- 输入问题回车发送；回答输出到标准输出，前缀使用该条 `message` 顶层的 `persona_name`（例如 `默认人格> `）。`persona_name` 缺失、为空字符串或只有空白时回退为 `助手> `，兼容不返回人格字段的旧实例。每条回复按自身事件里的名称显示，无头模式仍只输出正文、不加前缀。连接/处理状态、工具进度输出到标准错误。
+- 握手成功后要等到收到 `connected` 才显示 `你> ` 输入提示并接受提问；连接成功时只在标准错误提示一次 `[已连接]`。
+- 输入问题回车发送；回答输出到标准输出，前缀使用该条 `message` 顶层的 `persona_name`（例如 `默认人格> `）。`persona_name` 缺失、为空字符串或只有空白时回退为 `助手> `，兼容不返回人格字段的旧实例。每条回复按自身事件里的名称显示，无头模式仍只输出正文、不加前缀。正常的受理、开始处理、成功完成的工具调用和正常完成都不输出进度日志，标准错误保持安静。
 - 每次提问生成新的 `request_id`，并携带 `"source": "camellya-terminal-cli"`；配置了用户名时每条 `ask` 还携带 `username`；启用了设备访问时还携带 `source_fields`。
 - 输入 `/quit` 或 `/exit` 退出；如果还有已提交但未结束的问题，会等它们收尾后再退出。也可以按 `Ctrl+C` 立即断开。
 - 处于等待另一台设备（`waiting`）时暂停输入，`Ctrl+C` 会发送 `cancel_wait` 并退出。
 - 进行中收到 `draining` 时继续展示已有结果，但暂停发送新问题；`resumed` 后恢复。
-- 工具事件会显示 `display.label`（没有时用 `name`）及完成/失败状态，单个工具失败不影响继续接收回复。
+- 工具调用成功时不输出进度日志；失败时只提示一行 `[工具失败] {label}`（`label` 优先取 `display.label`，没有时用 `name`），单个工具失败不影响继续接收回复。
 - 收到 `error` 时按 `code` 提示 `busy`、`duplicate_request` 或 `invalid_request`，并恢复输入。
 - 同一内容的重复 `(response_id, part_index)` 只展示一次；没有 `request_id` 的 Agent 主动推送也会显示；未知事件类型直接跳过。
 - 管道输入结束时，会等待已提交的问题收到最终事件后退出，便于简单脚本测试。
@@ -92,7 +92,7 @@ camellya --headless "今天有什么安排？"
 ```
 
 - 使用 `POST /api/conversation/ask`，`Content-Type: application/json`、`Accept: text/event-stream`，保持响应流直到收到 `run.finished` 或 `disconnected`。
-- **标准输出只包含回复正文**；`[已受理]`、`[处理中]`、`[已完成]` 等进度写到标准错误，方便脚本重定向。
+- **标准输出只包含回复正文**；正常完成时标准错误为空，不再输出 `[已受理]`、`[处理中]`、`[已完成]`。仅失败、中断或未知结束状态时向标准错误写一行简短提示，例如 `[失败] 已保留已收到的内容。` 或 `[已中断] 已保留已收到的内容。`；传输与协议错误仍输出 `错误：…`。
 - 按到达顺序输出每条 `message`；支持 SSE 分块跨事件、跨行和跨 UTF-8 字符，忽略 `: keepalive` 注释。
 - 请求体固定携带 `"source": "camellya-terminal-cli(headless)"`，用于让 Agent 区分无头模式；用户名留空时不带 `username`；每次请求生成新的 `request_id`；超长（超过 200000 字符）或空白问题在本地直接拒绝。
 - `run.finished` 的 `status` 为 `done` 时退出码为 0；`failed`、`interrupted` 或其他状态退出码非 0，但已收到的内容仍会保留在标准输出。

@@ -39,12 +39,13 @@ impl RunStatus {
         matches!(self, Self::Done)
     }
 
-    pub fn status_line(&self) -> String {
+    /// 正常完成不产生状态日志；只有失败、中断或未知结束状态才返回需要提示的一行。
+    pub fn problem_line(&self) -> Option<String> {
         match self {
-            Self::Done => "[已完成]".to_string(),
-            Self::Failed => "[失败] 本次运行失败，已保留收到的内容。".to_string(),
-            Self::Interrupted => "[已中断] 本次运行已中断，已保留收到的内容。".to_string(),
-            Self::Other(status) => format!("[已结束] 运行状态：{status}"),
+            Self::Done => None,
+            Self::Failed => Some("[失败] 已保留已收到的内容。".to_string()),
+            Self::Interrupted => Some("[已中断] 已保留已收到的内容。".to_string()),
+            Self::Other(status) => Some(format!("[已结束] 状态：{status}")),
         }
     }
 }
@@ -268,6 +269,32 @@ mod tests {
         assert!(validate_outgoing_text(&limit).is_ok());
         let too_long = "好".repeat(MAX_TEXT_CHARS + 1);
         assert!(validate_outgoing_text(&too_long).is_err());
+    }
+
+    #[test]
+    fn only_abnormal_run_statuses_produce_a_problem_line() {
+        let done = json!({"type": "run.finished", "status": "done"});
+        assert_eq!(RunStatus::from_event(&done).problem_line(), None);
+
+        let failed = json!({"type": "run.finished", "status": "failed"});
+        assert_eq!(
+            RunStatus::from_event(&failed).problem_line().as_deref(),
+            Some("[失败] 已保留已收到的内容。")
+        );
+
+        let interrupted = json!({"type": "run.finished", "status": "interrupted"});
+        assert_eq!(
+            RunStatus::from_event(&interrupted)
+                .problem_line()
+                .as_deref(),
+            Some("[已中断] 已保留已收到的内容。")
+        );
+
+        let other = json!({"type": "run.finished", "status": "cancelled"});
+        assert_eq!(
+            RunStatus::from_event(&other).problem_line().as_deref(),
+            Some("[已结束] 状态：cancelled")
+        );
     }
 
     #[test]

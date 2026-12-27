@@ -153,14 +153,8 @@ fn handle_stream_event<W: Write, R: Write>(
     status_out: &mut R,
 ) -> Result<StreamAction, String> {
     match event_type(event) {
-        Some("accepted") => {
-            let _ = writeln!(status_out, "[已受理] 等待执行");
-            let _ = status_out.flush();
-        }
-        Some("run.started") => {
-            let _ = writeln!(status_out, "[处理中] 正在处理…");
-            let _ = status_out.flush();
-        }
+        // 受理与开始处理是正常流程：不输出进度日志，成功完成时标准错误保持为空。
+        Some("accepted") | Some("run.started") => {}
         Some("message") => {
             if let Some(text) = format_message_event(event, seen_parts) {
                 write_answer_block(out, &text)?;
@@ -168,8 +162,10 @@ fn handle_stream_event<W: Write, R: Write>(
         }
         Some("run.finished") => {
             let status = RunStatus::from_event(event);
-            let _ = writeln!(status_out, "{}", status.status_line());
-            let _ = status_out.flush();
+            if let Some(line) = status.problem_line() {
+                let _ = writeln!(status_out, "{line}");
+                let _ = status_out.flush();
+            }
             return Ok(StreamAction::Finished(status));
         }
         Some("disconnected") => {
@@ -384,10 +380,32 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "上午有一次组会。\n下午没有已登记的安排。\n"
         );
-        let status = String::from_utf8(status).unwrap();
-        assert!(status.contains("已受理"));
-        assert!(status.contains("正在处理"));
-        assert!(status.contains("已完成"));
+        // 无头模式成功完成时，标准错误不输出已受理、处理中、已完成等进度日志。
+        assert!(status.is_empty());
+    }
+
+    #[test]
+    fn stream_handler_only_logs_abnormal_finish_and_keeps_partial_answer() {
+        for (finish, expected) in [
+            ("failed", "[失败] 已保留已收到的内容。\n"),
+            ("interrupted", "[已中断] 已保留已收到的内容。\n"),
+            ("cancelled", "[已结束] 状态：cancelled\n"),
+        ] {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            let mut status = Vec::new();
+            let events = [
+                json!({"type":"accepted","seq":1}),
+                json!({"type":"run.started","seq":2}),
+                json!({"type":"message","response_id":"m1","part_index":0,"content":{"type":"text","text":"已产生的部分回复。"}}),
+                json!({"type":"run.finished","status":finish}),
+            ];
+            for event in &events {
+                handle_stream_event(event, &mut seen, &mut out, &mut status).unwrap();
+            }
+            assert_eq!(String::from_utf8(out).unwrap(), "已产生的部分回复。\n");
+            assert_eq!(String::from_utf8(status).unwrap(), expected);
+        }
     }
 
     #[test]

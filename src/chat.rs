@@ -135,17 +135,15 @@ impl ChatState {
             }
             Some("waiting") => {
                 self.link = LinkState::Waiting;
-                eprintln!(
-                    "[等待] 正在等待另一台设备释放连接，暂时无法输入。按 Ctrl+C 取消等待并退出。"
-                );
+                eprintln!("[等待] 另一台设备正在使用，按 Ctrl+C 取消。");
             }
             Some("draining") => {
                 self.link = LinkState::Draining;
-                eprintln!("[等待] 完成当前任务后将在另一台设备继续，已暂停发送新问题。");
+                eprintln!("[等待] 当前任务完成后将切换到另一台设备。");
             }
             Some("resumed") => {
                 self.link = LinkState::Connected;
-                eprintln!("[已恢复] 等待者已离开，已恢复输入。");
+                eprintln!("[已恢复] 可以继续输入。");
             }
             Some("disconnected") => {
                 let reason = event
@@ -155,20 +153,14 @@ impl ChatState {
                 self.link = LinkState::Closed;
                 eprintln!("[连接结束] {}", describe_disconnect_reason(reason));
                 if !self.is_idle() {
-                    eprintln!(
-                        "[提示] 仍有任务未确认结果，请前往网页历史查看，不要自动重复发送原问题。"
-                    );
+                    eprintln!("[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。");
                 }
                 return ServerFlow::Closed;
-            }
-            Some("accepted") => {
-                eprintln!("[已受理] 等待执行");
             }
             Some("run.started") => {
                 if let Some(run_id) = event.get("run_id").and_then(Value::as_str) {
                     self.active_runs.insert(run_id.to_string());
                 }
-                eprintln!("[处理中] 正在处理…");
             }
             Some("run.finished") => {
                 if let Some(run_id) = event.get("run_id").and_then(Value::as_str) {
@@ -182,32 +174,29 @@ impl ChatState {
                 if let Some(request_id) = event.get("request_id").and_then(Value::as_str) {
                     self.pending.remove(request_id);
                 }
-                eprintln!("{}", RunStatus::from_event(event).status_line());
+                if let Some(line) = RunStatus::from_event(event).problem_line() {
+                    eprintln!("{line}");
+                }
             }
             Some("tool.started") => {
                 let label = tool_label(event, &self.tool_labels);
                 if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
-                    self.tool_labels.insert(call_id.to_string(), label.clone());
+                    self.tool_labels.insert(call_id.to_string(), label);
                 }
-                eprintln!("[工具] {label} 开始");
             }
-            Some("tool.completed") | Some("tool.failed") => {
+            Some("tool.completed") => {
+                // 成功的工具调用不刷进度日志，只清理无需再展示的标签。
+                if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
+                    self.tool_labels.remove(call_id);
+                }
+            }
+            Some("tool.failed") => {
                 let label = tool_label(event, &self.tool_labels);
                 if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
                     self.tool_labels.remove(call_id);
                 }
-                let outcome = if kind == Some("tool.completed") {
-                    "已完成"
-                } else {
-                    "失败"
-                };
-                let duration = event
-                    .get("duration_ms")
-                    .and_then(Value::as_u64)
-                    .map(|ms| format!("（耗时 {ms} ms）"))
-                    .unwrap_or_default();
                 // 单个工具失败不代表整轮失败，继续等待本轮最终状态。
-                eprintln!("[工具] {label} {outcome}{duration}");
+                eprintln!("[工具失败] {label}");
             }
             Some("message") => {
                 if let Some(text) = format_message_event(event, &mut self.seen_parts) {
@@ -252,7 +241,7 @@ impl ChatState {
             return Ok(InputAction::Quit);
         }
         if self.link != LinkState::Connected {
-            eprintln!("[提示] 当前不可发送消息，请等待连接恢复后再试。");
+            eprintln!("[提示] 当前不可发送，请等待连接恢复。");
             return Ok(InputAction::Continue);
         }
         if let Err(err) = validate_outgoing_text(line) {
@@ -310,7 +299,7 @@ impl ChatState {
             None => eprintln!("[连接结束] 服务端关闭了连接。"),
         }
         if !self.is_idle() {
-            eprintln!("[提示] 仍有任务未确认结果，请前往网页历史查看，不要自动重复发送原问题。");
+            eprintln!("[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。");
         }
         ServerFlow::Closed
     }
@@ -389,7 +378,6 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
         HeaderValue::from_static(concat!("camellya/", env!("CARGO_PKG_VERSION"))),
     );
 
-    eprintln!("[连接中] 正在连接 {ws_url} …");
     let (mut ws, _response) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_async(request))
         .await
     {
@@ -445,12 +433,9 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
                 if signal.is_ok() {
                     if state.link == LinkState::Waiting {
                         let _ = ws.send(Message::text("{\"type\":\"cancel_wait\"}")).await;
-                        eprintln!("[退出] 已取消等待并断开连接。");
-                    } else {
-                        eprintln!("[退出] 已断开连接。");
                     }
                 } else {
-                    eprintln!("[退出] 无法监听中断信号，已断开连接。");
+                    eprintln!("[错误] 无法监听中断信号，已断开连接。");
                 }
                 break;
             }
@@ -495,11 +480,10 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
                     Some(line) => {
                         if state.handle_input(&line, &mut ws).await? == InputAction::Quit {
                             if state.is_idle() {
-                                eprintln!("[退出] 再见。");
                                 break;
                             }
                             // 已提交的问题仍可能产生结果：停止读取新输入，收尾后再退出。
-                            eprintln!("[退出] 已收到退出请求，将等待已提交的问题完成…");
+                            eprintln!("[退出] 等待已提交的问题完成…");
                             state.stdin_closed = true;
                             state.clear_prompt_line();
                         }

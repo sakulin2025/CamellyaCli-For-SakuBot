@@ -131,7 +131,6 @@ impl ChatState {
             Some("connected") => {
                 self.link = LinkState::Connected;
                 self.ever_connected = true;
-                eprintln!("[已连接] 已连接到 SakuBot，可以开始对话。输入 /quit 退出。");
             }
             Some("waiting") => {
                 self.link = LinkState::Waiting;

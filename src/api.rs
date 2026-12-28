@@ -1,6 +1,7 @@
 //! HTTP 接口：验证连接（GET /api/conversation-sources）与无头单次询问（POST + SSE）。
 
 use crate::config::{self, AppConfig};
+use crate::progress::Progress;
 use crate::protocol::{
     DeviceAccess, RunStatus, SOURCE_HEADLESS, build_ask_payload, describe_disconnect_reason,
     describe_protocol_error, event_type, format_message_event, validate_outgoing_text,
@@ -11,7 +12,7 @@ use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -145,18 +146,26 @@ fn write_answer_block<W: Write>(out: &mut W, text: &str) -> Result<(), String> {
         .map_err(|err| format!("无法写入标准输出：{err}"))
 }
 
+#[derive(Default)]
+struct StreamState {
+    seen_parts: HashSet<(String, u64)>,
+    progress: Option<Progress>,
+}
+
 /// 无头模式的状态信息写到 stderr，回答正文只写到 stdout。
 fn handle_stream_event<W: Write, R: Write>(
     event: &Value,
-    seen_parts: &mut HashSet<(String, u64)>,
+    state: &mut StreamState,
     out: &mut W,
     status_out: &mut R,
 ) -> Result<StreamAction, String> {
+    if let Some(line) = state.progress.as_mut().and_then(|p| p.line(event)) {
+        let _ = writeln!(status_out, "{line}");
+        let _ = status_out.flush();
+    }
     match event_type(event) {
-        // 受理与开始处理是正常流程：不输出进度日志，成功完成时标准错误保持为空。
-        Some("accepted") | Some("run.started") => {}
         Some("message") => {
-            if let Some(text) = format_message_event(event, seen_parts) {
+            if let Some(text) = format_message_event(event, &mut state.seen_parts) {
                 write_answer_block(out, &text)?;
             }
         }
@@ -254,7 +263,10 @@ pub async fn ask_once<W: Write, R: Write>(
 
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::new();
-    let mut seen_parts = HashSet::new();
+    let mut state = StreamState {
+        progress: std::io::stderr().is_terminal().then(Progress::default),
+        ..StreamState::default()
+    };
     let mut finished: Option<RunStatus> = None;
 
     'read: while let Some(chunk) = stream.next().await {
@@ -268,7 +280,7 @@ pub async fn ask_once<W: Write, R: Write>(
             let Ok(event) = serde_json::from_str::<Value>(&event.data) else {
                 continue;
             };
-            match handle_stream_event(&event, &mut seen_parts, out, status_out)? {
+            match handle_stream_event(&event, &mut state, out, status_out)? {
                 StreamAction::Continue => {}
                 StreamAction::Finished(run_status) => {
                     finished = Some(run_status);
@@ -287,7 +299,7 @@ pub async fn ask_once<W: Write, R: Write>(
                 continue;
             };
             if let StreamAction::Finished(run_status) =
-                handle_stream_event(&event, &mut seen_parts, out, status_out)?
+                handle_stream_event(&event, &mut state, out, status_out)?
             {
                 finished = Some(run_status);
                 break;
@@ -355,8 +367,31 @@ mod tests {
     }
 
     #[test]
+    fn progress_stays_separate_from_answers_after_tool_failure() {
+        let mut state = StreamState {
+            progress: Some(Progress::default()),
+            ..StreamState::default()
+        };
+        let mut out = Vec::new();
+        let mut status = Vec::new();
+        for event in [
+            json!({"type":"run.started"}),
+            json!({"type":"tool.started","call_id":"c1","name":"搜索"}),
+            json!({"type":"tool.failed","call_id":"c1"}),
+            json!({"type":"message","content":{"type":"text","text":"请稍后重试。"}}),
+        ] {
+            handle_stream_event(&event, &mut state, &mut out, &mut status).unwrap();
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), "请稍后重试。\n");
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            "[思考中]\n[调用工具] 搜索\n[工具失败] 搜索\n"
+        );
+    }
+
+    #[test]
     fn stream_handler_outputs_ordered_messages_and_ignores_duplicates() {
-        let mut seen = HashSet::new();
+        let mut state = StreamState::default();
         let mut out = Vec::new();
         let mut status = Vec::new();
         let events = [
@@ -370,7 +405,7 @@ mod tests {
         let mut final_action = None;
         for event in &events {
             if let StreamAction::Finished(status) =
-                handle_stream_event(event, &mut seen, &mut out, &mut status).unwrap()
+                handle_stream_event(event, &mut state, &mut out, &mut status).unwrap()
             {
                 final_action = Some(status);
             }
@@ -391,7 +426,7 @@ mod tests {
             ("interrupted", "[已中断] 已保留已收到的内容。\n"),
             ("cancelled", "[已结束] 状态：cancelled\n"),
         ] {
-            let mut seen = HashSet::new();
+            let mut state = StreamState::default();
             let mut out = Vec::new();
             let mut status = Vec::new();
             let events = [
@@ -401,7 +436,7 @@ mod tests {
                 json!({"type":"run.finished","status":finish}),
             ];
             for event in &events {
-                handle_stream_event(event, &mut seen, &mut out, &mut status).unwrap();
+                handle_stream_event(event, &mut state, &mut out, &mut status).unwrap();
             }
             assert_eq!(String::from_utf8(out).unwrap(), "已产生的部分回复。\n");
             assert_eq!(String::from_utf8(status).unwrap(), expected);
@@ -410,12 +445,12 @@ mod tests {
 
     #[test]
     fn stream_handler_reports_disconnect_as_unconfirmed() {
-        let mut seen = HashSet::new();
+        let mut state = StreamState::default();
         let mut out = Vec::new();
         let mut status = Vec::new();
         let err = handle_stream_event(
             &json!({"type":"disconnected","reason":"reconnect: false"}),
-            &mut seen,
+            &mut state,
             &mut out,
             &mut status,
         )

@@ -2,6 +2,7 @@
 
 use crate::api::authorization_header;
 use crate::config::{self, AppConfig};
+use crate::progress::Progress;
 use crate::protocol::{
     DeviceAccess, RunStatus, SOURCE_CONTINUOUS, build_ask_payload, describe_disconnect_reason,
     describe_protocol_error, event_type, format_message_event, persona_display_name,
@@ -9,7 +10,7 @@ use crate::protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -58,7 +59,7 @@ struct ChatState {
     /// 已发出但尚未随 run.finished 收尾的本地 request_id。
     pending: HashSet<String>,
     active_runs: HashSet<String>,
-    tool_labels: HashMap<String, String>,
+    progress: Progress,
     seen_parts: HashSet<(String, u64)>,
 }
 
@@ -78,7 +79,7 @@ impl ChatState {
             device_access_hint,
             pending: HashSet::new(),
             active_runs: HashSet::new(),
-            tool_labels: HashMap::new(),
+            progress: Progress::default(),
             seen_parts: HashSet::new(),
         }
     }
@@ -126,6 +127,9 @@ impl ChatState {
     fn handle_event(&mut self, event: &Value) -> ServerFlow {
         self.clear_prompt_line();
         let kind = event_type(event);
+        if let Some(line) = self.progress.line(event) {
+            eprintln!("{line}");
+        }
 
         match kind {
             Some("connected") => {
@@ -173,29 +177,12 @@ impl ChatState {
                 if let Some(request_id) = event.get("request_id").and_then(Value::as_str) {
                     self.pending.remove(request_id);
                 }
+                if self.active_runs.is_empty() {
+                    self.progress.clear();
+                }
                 if let Some(line) = RunStatus::from_event(event).problem_line() {
                     eprintln!("{line}");
                 }
-            }
-            Some("tool.started") => {
-                let label = tool_label(event, &self.tool_labels);
-                if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
-                    self.tool_labels.insert(call_id.to_string(), label);
-                }
-            }
-            Some("tool.completed") => {
-                // 成功的工具调用不刷进度日志，只清理无需再展示的标签。
-                if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
-                    self.tool_labels.remove(call_id);
-                }
-            }
-            Some("tool.failed") => {
-                let label = tool_label(event, &self.tool_labels);
-                if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
-                    self.tool_labels.remove(call_id);
-                }
-                // 单个工具失败不代表整轮失败，继续等待本轮最终状态。
-                eprintln!("[工具失败] {label}");
             }
             Some("message") => {
                 if let Some(text) = format_message_event(event, &mut self.seen_parts) {
@@ -224,7 +211,6 @@ impl ChatState {
             _ => {}
         }
 
-        self.show_prompt_if_ready();
         ServerFlow::Continue
     }
 
@@ -233,7 +219,6 @@ impl ChatState {
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            self.show_prompt_if_ready();
             return Ok(InputAction::Continue);
         }
         if matches!(trimmed, "/quit" | "/exit") {
@@ -245,10 +230,14 @@ impl ChatState {
         }
         if let Err(err) = validate_outgoing_text(line) {
             eprintln!("[提示] {err}");
-            self.show_prompt_if_ready();
             return Ok(InputAction::Continue);
         }
 
+        self.send_question(line, ws).await?;
+        Ok(InputAction::Continue)
+    }
+
+    async fn send_question(&mut self, line: &str, ws: &mut WsStream) -> Result<(), String> {
         let request_id = Uuid::new_v4().simple().to_string();
         // 每次发送时读取当前终端工作目录；未启用设备访问时既不出现在请求中也不查询。
         let directory = if self.device_access_hint.is_some() {
@@ -273,7 +262,7 @@ impl ChatState {
             .await
             .map_err(|_| self.connection_problem("发送问题失败"))?;
         self.pending.insert(request_id);
-        Ok(InputAction::Continue)
+        Ok(())
     }
 
     fn connection_problem(&self, what: &str) -> String {
@@ -307,32 +296,6 @@ impl ChatState {
 /// 给 close frame 一个短别名，避免与结构体字段和其他导入混淆。
 mod tungstenite_close {
     pub use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-}
-
-fn tool_label(event: &Value, labels: &HashMap<String, String>) -> String {
-    let call_id = event.get("call_id").and_then(Value::as_str);
-    if let Some(label) = call_id.and_then(|id| labels.get(id)) {
-        return label.clone();
-    }
-    if let Some(label) = event
-        .get("display")
-        .and_then(|display| display.get("label"))
-        .and_then(Value::as_str)
-        .filter(|label| !label.is_empty())
-    {
-        return label.to_string();
-    }
-    if let Some(name) = event
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-    {
-        return name.to_string();
-    }
-    match call_id {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => "工具".to_string(),
-    }
 }
 
 /// 回复前缀优先使用 `message` 顶层的人格显示名称（例如 `默认人格> `）。
@@ -371,7 +334,11 @@ fn describe_handshake_http(status: u16) -> String {
 }
 
 /// 启动持续对话。只有收到 `connected` 后才显示输入提示并接受提问。
-pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
+pub async fn run_chat(
+    config: &AppConfig,
+    token: &str,
+    initial_message: Option<String>,
+) -> Result<(), String> {
     let ws_url = config::websocket_url(&config.base_url)?;
     let mut request = ws_url
         .as_str()
@@ -385,7 +352,7 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
         HeaderValue::from_static(concat!("camellya/", env!("CARGO_PKG_VERSION"))),
     );
 
-    let (mut ws, _response) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_async(request))
+    let (ws, _response) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_async(request))
         .await
     {
         Ok(Ok(pair)) => pair,
@@ -406,14 +373,14 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
     };
 
     let interactive = io::stdin().is_terminal();
-    let mut state = ChatState::new(
+    let state = ChatState::new(
         interactive,
         config.username.clone(),
         config.device_access_hint.clone(),
     );
 
     // 用独立 OS 线程读取标准输入；不占用 Tokio 的阻塞线程池，退出时不会拖住进程。
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = stdin.lock();
@@ -431,6 +398,15 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
         }
     });
 
+    run_session(ws, state, line_rx, initial_message).await
+}
+
+async fn run_session(
+    mut ws: WsStream,
+    mut state: ChatState,
+    mut line_rx: mpsc::UnboundedReceiver<String>,
+    mut initial_message: Option<String>,
+) -> Result<(), String> {
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
 
     loop {
@@ -503,6 +479,14 @@ pub async fn run_chat(config: &AppConfig, token: &str) -> Result<(), String> {
             }
         }
 
+        // 首次 connected 后先发送命令行消息，再显示提示符或处理已排队的输入。
+        if state.link == LinkState::Connected
+            && let Some(text) = initial_message.take()
+        {
+            state.send_question(&text, &mut ws).await?;
+        }
+        state.show_prompt_if_ready();
+
         // 管道输入结束后，等待已提交的问题收到最终事件再退出。
         if state.stdin_closed && state.is_idle() {
             break;
@@ -518,27 +502,60 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn tool_label_prefers_display_label_then_name() {
-        let mut labels = HashMap::new();
-        let started = json!({
-            "type": "tool.started",
-            "call_id": "c1",
-            "name": "raw_tool",
-            "display": {"label": "读取日程"}
-        });
-        assert_eq!(tool_label(&started, &labels), "读取日程");
-        labels.insert("c1".into(), "读取日程".into());
-        assert_eq!(
-            tool_label(&json!({"call_id": "c1", "name": "raw_tool"}), &labels),
-            "读取日程"
-        );
-        assert_eq!(
-            tool_label(&json!({"call_id": "c2", "name": "raw_tool"}), &labels),
-            "raw_tool"
-        );
-        assert_eq!(tool_label(&json!({"call_id": "c3"}), &labels), "c3");
-        assert_eq!(tool_label(&json!({}), &labels), "工具");
+    #[tokio::test]
+    async fn initial_message_waits_for_connection_and_allows_follow_up() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = async {
+            let (ws, _) = connect_async(url).await.unwrap();
+            let state = ChatState::new(false, None, None);
+            run_session(ws, state, rx, Some("字段1 字段2".into()))
+                .await
+                .unwrap();
+        };
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            ws.send(Message::text(r#"{"type":"waiting"}"#))
+                .await
+                .unwrap();
+            ws.send(Message::Ping(Default::default())).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().is_pong());
+            ws.send(Message::text(r#"{"type":"connected"}"#))
+                .await
+                .unwrap();
+
+            for expected in ["字段1 字段2", "继续"] {
+                let frame = ws.next().await.unwrap().unwrap();
+                let ask = parse_event_text(frame.to_text().unwrap()).unwrap();
+                assert_eq!(ask["type"], "ask");
+                assert_eq!(ask["text"], expected);
+                let done =
+                    json!({"type":"run.finished","status":"done","request_id":ask["request_id"]});
+                ws.send(Message::text(done.to_string())).await.unwrap();
+                if expected != "继续" {
+                    for kind in ["draining", "resumed"] {
+                        ws.send(Message::text(json!({"type":kind}).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    ws.send(Message::Ping(Default::default())).await.unwrap();
+                    assert!(ws.next().await.unwrap().unwrap().is_pong());
+                    tx.send("继续".into()).unwrap();
+                }
+            }
+            drop(tx);
+            assert!(ws.next().await.unwrap().unwrap().is_close());
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

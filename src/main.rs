@@ -2,6 +2,7 @@ mod api;
 mod chat;
 mod config;
 mod credentials;
+mod progress;
 mod protocol;
 mod setup;
 mod sse;
@@ -27,16 +28,33 @@ pub const VERSION: &str = concat!(
     about = "camellya —— SakuBot 会话端点终端客户端（持续对话 / 无头单次问答）"
 )]
 struct Cli {
-    /// 无头模式：只问一次，把回复写到标准输出后退出（首次使用前需先完成初始化）
-    #[arg(long, value_name = "问题", conflicts_with = "init")]
-    headless: Option<String>,
+    /// 连接后发送的首条消息；多个参数用空格拼接，回复后继续聊天
+    #[arg(value_name = "消息", conflicts_with_all = ["init", "headless"])]
+    message: Vec<String>,
+
+    /// 无头模式：多个参数用空格拼成一个问题，输出回复后退出（需先初始化）
+    #[arg(long, value_name = "问题", num_args = 1.., action = clap::ArgAction::Set, conflicts_with = "init")]
+    headless: Option<Vec<String>>,
 
     /// 初始化或修改连接配置：先验证现有配置是否可连接，再按需修改
     #[arg(long)]
     init: bool,
 }
 
+impl Cli {
+    fn initial_message(&self) -> Result<Option<String>, String> {
+        let parts = self.headless.as_ref().unwrap_or(&self.message);
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let text = parts.join(" ");
+        protocol::validate_outgoing_text(&text)?;
+        Ok(Some(text))
+    }
+}
+
 async fn run(cli: Cli) -> Result<ExitCode, String> {
+    let initial_message = cli.initial_message()?;
     let config_path: PathBuf = config::config_path()?;
     let store = FileCredentialStore::from_config_path(&config_path);
     let client = api::build_http_client()?;
@@ -107,8 +125,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
     // 令牌从本地凭据文件读取，以配置中的规范化实例地址为账户；绝不从 URL 或配置文件读取。
     let token = store.get_token(&config.base_url)?;
 
-    if let Some(question) = cli.headless {
-        protocol::validate_outgoing_text(&question)?;
+    if let (Some(_), Some(question)) = (&cli.headless, &initial_message) {
         let stdout = io::stdout();
         let stderr = io::stderr();
         let mut out = stdout.lock();
@@ -117,7 +134,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             &client,
             &config,
             &token,
-            &question,
+            question,
             &mut out,
             &mut status_out,
         )
@@ -130,7 +147,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         });
     }
 
-    chat::run_chat(&config, &token).await?;
+    chat::run_chat(&config, &token, initial_message).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -152,7 +169,50 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::VERSION;
+    use super::{Cli, VERSION};
+    use clap::Parser;
+
+    #[test]
+    fn joins_message_arguments_and_preserves_quoted_spaces() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().initial_message();
+        assert_eq!(parse(&["camellya"]).unwrap(), None);
+        assert_eq!(
+            parse(&["camellya", "字段1", "字段2  字段3"])
+                .unwrap()
+                .as_deref(),
+            Some("字段1 字段2  字段3")
+        );
+        assert_eq!(
+            parse(&["camellya", "--", "-示例"]).unwrap().as_deref(),
+            Some("-示例")
+        );
+        assert!(parse(&["camellya", "  "]).is_err());
+    }
+
+    #[test]
+    fn headless_joins_arguments_into_one_question() {
+        let cli = Cli::try_parse_from(["camellya", "--headless", "字段1", "字段2"]).unwrap();
+        assert_eq!(
+            cli.initial_message().unwrap().as_deref(),
+            Some("字段1 字段2")
+        );
+        assert!(Cli::try_parse_from(["camellya", "--headless"]).is_err());
+        assert!(
+            Cli::try_parse_from(["camellya", "--headless", "   "])
+                .unwrap()
+                .initial_message()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn message_conflicts_with_other_modes() {
+        assert!(Cli::try_parse_from(["camellya", "--init", "你好"]).is_err());
+        assert!(Cli::try_parse_from(["camellya", "你好", "--headless", "问题"]).is_err());
+        assert!(Cli::try_parse_from(["camellya", "--headless", "问题", "--init"]).is_err());
+        assert!(Cli::try_parse_from(["camellya", "--init"]).is_ok());
+        assert!(Cli::try_parse_from(["camellya", "--headless", "问题"]).is_ok());
+    }
 
     /// 回归：实例的 TLS 端点可能只接受混合后量子组 X25519MLKEM768。
     /// ring provider 只提供经典组，会在握手阶段被重置；aws-lc-rs 默认优先提供该混合组。

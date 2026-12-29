@@ -6,6 +6,7 @@ mod progress;
 mod protocol;
 mod setup;
 mod sse;
+mod terminal;
 
 use clap::Parser;
 use credentials::{CredentialStore, FileCredentialStore};

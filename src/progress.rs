@@ -43,7 +43,7 @@ impl Progress {
     }
 }
 
-fn tool_label(event: &Value, id: Option<&str>) -> String {
+pub(crate) fn tool_label(event: &Value, id: Option<&str>) -> String {
     [
         event["display"]["label"].as_str(),
         event["name"].as_str(),

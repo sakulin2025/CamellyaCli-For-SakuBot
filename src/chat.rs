@@ -1,4 +1,4 @@
-//! 默认的持续对话：WebSocket + 简单的行式输入输出（不使用 TUI）。
+//! 默认的持续对话：WebSocket + 内联终端或普通行式输入输出。
 
 use crate::api::authorization_header;
 use crate::config::{self, AppConfig};
@@ -8,6 +8,8 @@ use crate::protocol::{
     describe_protocol_error, event_type, format_message_event, persona_display_name,
     validate_outgoing_text,
 };
+use crate::terminal::{Action, Ui};
+use crossterm::event::{Event, EventStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -49,6 +51,7 @@ enum InputAction {
 }
 
 struct ChatState {
+    ui: Option<Ui>,
     link: LinkState,
     interactive: bool,
     ever_connected: bool,
@@ -70,6 +73,7 @@ impl ChatState {
         device_access_hint: Option<String>,
     ) -> Self {
         Self {
+            ui: None,
             link: LinkState::Connecting,
             interactive,
             ever_connected: false,
@@ -99,6 +103,7 @@ impl ChatState {
 
     fn show_prompt_if_ready(&mut self) {
         if self.interactive
+            && self.ui.is_none()
             && self.link == LinkState::Connected
             && !self.stdin_closed
             && !self.prompt_visible
@@ -114,6 +119,10 @@ impl ChatState {
         if text.is_empty() {
             return;
         }
+        if let Some(ui) = &mut self.ui {
+            ui.message(prefix, text);
+            return;
+        }
         self.clear_prompt_line();
         let mut out = io::stdout().lock();
         let _ = out.write_all(prefix.as_bytes());
@@ -124,11 +133,21 @@ impl ChatState {
         let _ = out.flush();
     }
 
+    fn notice(&mut self, line: String) {
+        if let Some(ui) = &mut self.ui {
+            ui.notice(line);
+        } else {
+            eprintln!("{line}");
+        }
+    }
+
     fn handle_event(&mut self, event: &Value) -> ServerFlow {
         self.clear_prompt_line();
         let kind = event_type(event);
-        if let Some(line) = self.progress.line(event) {
-            eprintln!("{line}");
+        if let Some(ui) = &mut self.ui {
+            ui.event(event);
+        } else if let Some(line) = self.progress.line(event) {
+            self.notice(line);
         }
 
         match kind {
@@ -138,15 +157,15 @@ impl ChatState {
             }
             Some("waiting") => {
                 self.link = LinkState::Waiting;
-                eprintln!("[等待] 另一台设备正在使用，按 Ctrl+C 取消。");
+                self.notice("[等待] 另一台设备正在使用，按 Ctrl+C 取消。".into());
             }
             Some("draining") => {
                 self.link = LinkState::Draining;
-                eprintln!("[等待] 当前任务完成后将切换到另一台设备。");
+                self.notice("[等待] 当前任务完成后将切换到另一台设备。".into());
             }
             Some("resumed") => {
                 self.link = LinkState::Connected;
-                eprintln!("[已恢复] 可以继续输入。");
+                self.notice("[已恢复] 可以继续输入。".into());
             }
             Some("disconnected") => {
                 let reason = event
@@ -154,9 +173,11 @@ impl ChatState {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 self.link = LinkState::Closed;
-                eprintln!("[连接结束] {}", describe_disconnect_reason(reason));
+                self.notice(format!("[连接结束] {}", describe_disconnect_reason(reason)));
                 if !self.is_idle() {
-                    eprintln!("[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。");
+                    self.notice(
+                        "[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。".into(),
+                    );
                 }
                 return ServerFlow::Closed;
             }
@@ -181,7 +202,7 @@ impl ChatState {
                     self.progress.clear();
                 }
                 if let Some(line) = RunStatus::from_event(event).problem_line() {
-                    eprintln!("{line}");
+                    self.notice(line);
                 }
             }
             Some("message") => {
@@ -192,7 +213,7 @@ impl ChatState {
             }
             Some("error") => {
                 let code = event.get("code").and_then(Value::as_str);
-                eprintln!("[错误] {}", describe_protocol_error(code));
+                self.notice(format!("[错误] {}", describe_protocol_error(code)));
                 // 被拒绝的提问不会再有 run.finished；清掉对应的待完成记录以恢复输入。
                 let mut removed = false;
                 if let Some(request_id) = event.get("request_id").and_then(Value::as_str) {
@@ -225,15 +246,18 @@ impl ChatState {
             return Ok(InputAction::Quit);
         }
         if self.link != LinkState::Connected {
-            eprintln!("[提示] 当前不可发送，请等待连接恢复。");
+            self.notice("[提示] 当前不可发送，请等待连接恢复。".into());
             return Ok(InputAction::Continue);
         }
         if let Err(err) = validate_outgoing_text(line) {
-            eprintln!("[提示] {err}");
+            self.notice(format!("[提示] {err}"));
             return Ok(InputAction::Continue);
         }
 
         self.send_question(line, ws).await?;
+        if let Some(ui) = &mut self.ui {
+            ui.clear_draft();
+        }
         Ok(InputAction::Continue)
     }
 
@@ -262,6 +286,9 @@ impl ChatState {
             .await
             .map_err(|_| self.connection_problem("发送问题失败"))?;
         self.pending.insert(request_id);
+        if let Some(ui) = &mut self.ui {
+            ui.sent(input_prompt(self.username.as_deref()), line);
+        }
         Ok(())
     }
 
@@ -282,12 +309,12 @@ impl ChatState {
             Some(frame) => {
                 let code = u16::from(frame.code);
                 let reason = describe_disconnect_reason(frame.reason.as_str());
-                eprintln!("[连接结束] 关闭码 {code}：{reason}");
+                self.notice(format!("[连接结束] 关闭码 {code}：{reason}"));
             }
-            None => eprintln!("[连接结束] 服务端关闭了连接。"),
+            None => self.notice("[连接结束] 服务端关闭了连接。".into()),
         }
         if !self.is_idle() {
-            eprintln!("[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。");
+            self.notice("[提示] 仍有任务未确认，请查看网页历史，不要重复发送原问题。".into());
         }
         ServerFlow::Closed
     }
@@ -333,7 +360,7 @@ fn describe_handshake_http(status: u16) -> String {
     }
 }
 
-/// 启动持续对话。只有收到 `connected` 后才显示输入提示并接受提问。
+/// 启动持续对话。只有收到 `connected` 后才可发送提问。
 pub async fn run_chat(
     config: &AppConfig,
     token: &str,
@@ -373,7 +400,11 @@ pub async fn run_chat(
     };
 
     let interactive = io::stdin().is_terminal();
-    let state = ChatState::new(
+    let inline = interactive
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|v| v != "dumb");
+    let mut state = ChatState::new(
         interactive,
         config.username.clone(),
         config.device_access_hint.clone(),
@@ -381,23 +412,27 @@ pub async fn run_chat(
 
     // 用独立 OS 线程读取标准输入；不占用 Tokio 的阻塞线程池，退出时不会拖住进程。
     let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-                    if line_tx.send(trimmed).is_err() {
-                        break;
+    if inline && let Ok(ui) = Ui::open() {
+        state.ui = Some(ui);
+        drop(line_tx);
+    } else {
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        if line_tx.send(trimmed).is_err() {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
-
+        });
+    }
     run_session(ws, state, line_rx, initial_message).await
 }
 
@@ -409,18 +444,44 @@ async fn run_session(
 ) -> Result<(), String> {
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
 
+    let mut keys = if state.ui.is_some() {
+        EventStream::new().left_stream()
+    } else {
+        futures_util::stream::pending().right_stream()
+    };
+    let mut timer = tokio::time::interval(Duration::from_millis(90));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let animate = state.ui.as_ref().is_some_and(|ui| ui.is_animating());
+        let mut submission = None;
+        let mut interrupt = false;
         tokio::select! {
+            _ = timer.tick(), if animate => {
+                if let Some(ui) = &mut state.ui {
+                    ui.advance();
+                }
+            }
+            key = keys.next() => {
+                match key {
+                    Some(Ok(Event::Key(key))) => {
+                        let Some(ui) = &mut state.ui else { continue };
+                        match ui.key(key, state.stdin_closed) {
+                            Action::Interrupt => interrupt = true,
+                            Action::Submit(text) => submission = Some(text),
+                            Action::Edit => {}
+                        }
+                    }
+                    Some(Ok(Event::Resize(..))) => {}
+                    Some(Ok(_)) => continue,
+                    _ => return Err("终端输入已断开。".into()),
+                }
+            }
             signal = &mut ctrl_c => {
                 state.clear_prompt_line();
-                if signal.is_ok() {
-                    if state.link == LinkState::Waiting {
-                        let _ = ws.send(Message::text("{\"type\":\"cancel_wait\"}")).await;
-                    }
-                } else {
-                    eprintln!("[错误] 无法监听中断信号，已断开连接。");
+                if signal.is_err() {
+                    return Err("无法监听中断信号，已断开连接。".into());
                 }
-                break;
+                interrupt = true;
             }
 
             incoming = ws.next() => {
@@ -458,25 +519,29 @@ async fn run_session(
                 }
             }
 
-            maybe_line = line_rx.recv(), if state.ever_connected && !state.stdin_closed => {
-                match maybe_line {
-                    Some(line) => {
-                        if state.handle_input(&line, &mut ws).await? == InputAction::Quit {
-                            if state.is_idle() {
-                                break;
-                            }
-                            // 已提交的问题仍可能产生结果：停止读取新输入，收尾后再退出。
-                            eprintln!("[退出] 等待已提交的问题完成…");
-                            state.stdin_closed = true;
-                            state.clear_prompt_line();
-                        }
-                    }
-                    None => {
-                        state.stdin_closed = true;
-                        state.clear_prompt_line();
-                    }
+            maybe_line = line_rx.recv(), if state.ui.is_none() && state.ever_connected && !state.stdin_closed => {
+                submission = maybe_line;
+                if submission.is_none() {
+                    state.stdin_closed = true;
+                    state.clear_prompt_line();
                 }
             }
+        }
+        if interrupt {
+            if state.link == LinkState::Waiting {
+                let _ = ws.send(Message::text(r#"{"type":"cancel_wait"}"#)).await;
+            }
+            break;
+        }
+        if let Some(line) = submission
+            && state.handle_input(&line, &mut ws).await? == InputAction::Quit
+        {
+            if state.is_idle() {
+                break;
+            }
+            state.notice("[退出] 等待已提交的问题完成…".into());
+            state.stdin_closed = true;
+            state.clear_prompt_line();
         }
 
         // 首次 connected 后先发送命令行消息，再显示提示符或处理已排队的输入。
@@ -485,7 +550,19 @@ async fn run_session(
         {
             state.send_question(&text, &mut ws).await?;
         }
-        state.show_prompt_if_ready();
+        if let Some(ui) = &mut state.ui {
+            let prompt = if state.stdin_closed {
+                "退出中> ".into()
+            } else if state.link == LinkState::Connected {
+                input_prompt(state.username.as_deref())
+            } else {
+                "等待中> ".into()
+            };
+            ui.redraw(&prompt)
+                .map_err(|err| format!("终端刷新失败：{err}"))?;
+        } else {
+            state.show_prompt_if_ready();
+        }
 
         // 管道输入结束后，等待已提交的问题收到最终事件再退出。
         if state.stdin_closed && state.is_idle() {

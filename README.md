@@ -9,6 +9,10 @@
 
 协议依据见 [doc.md](doc.md)。
 
+## 开源协议
+
+本项目基于 [MIT 协议](LICENSE) 开源。
+
 ## 构建
 
 需要 Rust stable（本项目使用 Rust 2024 Edition 开发）。Windows 使用 MSVC 工具链；macOS 需要 Xcode Command Line Tools（如需编译 `aws-lc-sys`，可先执行 `xcode-select --install`，并确认 `cmake` 可用）。

@@ -3,6 +3,7 @@ name = "camellya-cli"
 version = "0.1.0"
 edition = "2024"
 description = "A terminal client for SakuBot conversation endpoints"
+license = "MIT"
 
 [[bin]]
 name = "camellya"

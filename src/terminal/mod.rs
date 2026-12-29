@@ -1,4 +1,5 @@
 mod input;
+mod markdown;
 mod render;
 mod state;
 
@@ -103,10 +104,7 @@ impl Ui {
     }
 
     pub fn message(&mut self, prefix: &str, text: &str) {
-        self.output.push(Line::from(vec![
-            prefix.to_owned().green().bold(),
-            text.strip_suffix('\n').unwrap_or(text).to_owned().into(),
-        ]));
+        self.output.push(markdown::message(prefix, text));
     }
 
     fn flush_output(&mut self) -> io::Result<()> {

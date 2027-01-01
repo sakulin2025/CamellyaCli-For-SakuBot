@@ -8,7 +8,7 @@ use crate::protocol::{
     describe_protocol_error, event_type, format_message_event, persona_display_name,
     validate_outgoing_text,
 };
-use crate::terminal::{Action, Ui};
+use crate::terminal::{Action, TargetStatus, Ui};
 use crossterm::event::{Event, EventStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -59,6 +59,7 @@ struct ChatState {
     prompt_visible: bool,
     username: Option<String>,
     device_access_hint: Option<String>,
+    first_target: Option<String>,
     /// 已发出但尚未随 run.finished 收尾的本地 request_id。
     pending: HashSet<String>,
     active_runs: HashSet<String>,
@@ -71,6 +72,7 @@ impl ChatState {
         interactive: bool,
         username: Option<String>,
         device_access_hint: Option<String>,
+        first_target: Option<String>,
     ) -> Self {
         Self {
             ui: None,
@@ -81,6 +83,7 @@ impl ChatState {
             prompt_visible: false,
             username,
             device_access_hint,
+            first_target,
             pending: HashSet::new(),
             active_runs: HashSet::new(),
             progress: Progress::default(),
@@ -281,6 +284,7 @@ impl ChatState {
             SOURCE_CONTINUOUS,
             true,
             device_access,
+            self.first_target.as_deref(),
         );
         ws.send(Message::text(payload.to_string()))
             .await
@@ -288,6 +292,9 @@ impl ChatState {
         self.pending.insert(request_id);
         if let Some(ui) = &mut self.ui {
             ui.sent(input_prompt(self.username.as_deref()), line);
+        }
+        if let Some(target) = self.first_target.take() {
+            self.notice(format!("已携带目标对象 {target}"));
         }
         Ok(())
     }
@@ -365,6 +372,7 @@ pub async fn run_chat(
     config: &AppConfig,
     token: &str,
     initial_message: Option<String>,
+    target: Option<String>,
 ) -> Result<(), String> {
     let ws_url = config::websocket_url(&config.base_url)?;
     let mut request = ws_url
@@ -408,6 +416,7 @@ pub async fn run_chat(
         interactive,
         config.username.clone(),
         config.device_access_hint.clone(),
+        target,
     );
 
     // 用独立 OS 线程读取标准输入；不占用 Tokio 的阻塞线程池，退出时不会拖住进程。
@@ -558,7 +567,12 @@ async fn run_session(
             } else {
                 "等待中> ".into()
             };
-            ui.redraw(&prompt)
+            let target = match (&state.first_target, &state.device_access_hint) {
+                (None, _) => TargetStatus::None,
+                (Some(_), Some(_)) => TargetStatus::Attached,
+                (Some(_), None) => TargetStatus::MissingHint,
+            };
+            ui.redraw(&prompt, target)
                 .map_err(|err| format!("终端刷新失败：{err}"))?;
         } else {
             state.show_prompt_if_ready();
@@ -589,7 +603,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let client = async {
             let (ws, _) = connect_async(url).await.unwrap();
-            let state = ChatState::new(false, None, None);
+            let state = ChatState::new(false, None, None, Some("a.txt".into()));
             run_session(ws, state, rx, Some("字段1 字段2".into()))
                 .await
                 .unwrap();
@@ -611,6 +625,11 @@ mod tests {
                 let ask = parse_event_text(frame.to_text().unwrap()).unwrap();
                 assert_eq!(ask["type"], "ask");
                 assert_eq!(ask["text"], expected);
+                if expected == "继续" {
+                    assert!(ask.get("source_fields").is_none());
+                } else {
+                    assert_eq!(ask["source_fields"], json!({"目标对象":"a.txt"}));
+                }
                 let done =
                     json!({"type":"run.finished","status":"done","request_id":ask["request_id"]});
                 ws.send(Message::text(done.to_string())).await.unwrap();
@@ -685,7 +704,7 @@ mod tests {
 
     #[test]
     fn pending_request_is_cleared_when_run_finishes() {
-        let mut state = ChatState::new(false, None, None);
+        let mut state = ChatState::new(false, None, None, None);
         state.link = LinkState::Connected;
         state.pending.insert("q1".into());
         state.active_runs.insert("r1".into());

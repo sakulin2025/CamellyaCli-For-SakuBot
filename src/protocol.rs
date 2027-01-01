@@ -89,6 +89,7 @@ pub fn build_ask_payload(
     source: &str,
     websocket: bool,
     device_access: Option<DeviceAccess<'_>>,
+    target: Option<&str>,
 ) -> Value {
     let mut payload = Map::new();
     if websocket {
@@ -105,8 +106,8 @@ pub fn build_ask_payload(
     if !source.is_empty() {
         payload.insert("source".to_string(), Value::String(source.to_string()));
     }
+    let mut fields = Map::new();
     if let Some(access) = device_access {
-        let mut fields = Map::new();
         fields.insert(
             "访问此设备的提示".to_string(),
             Value::String(access.hint.to_string()),
@@ -115,6 +116,11 @@ pub fn build_ask_payload(
             "目录".to_string(),
             Value::String(access.directory.to_string()),
         );
+    }
+    if let Some(target) = target {
+        fields.insert("目标对象".into(), Value::String(target.into()));
+    }
+    if !fields.is_empty() {
         payload.insert("source_fields".to_string(), Value::Object(fields));
     }
     Value::Object(payload)
@@ -215,8 +221,15 @@ mod tests {
 
     #[test]
     fn ws_payload_has_type_source_and_optional_username() {
-        let payload =
-            build_ask_payload("你好", "req-1", Some("小林"), SOURCE_CONTINUOUS, true, None);
+        let payload = build_ask_payload(
+            "你好",
+            "req-1",
+            Some("小林"),
+            SOURCE_CONTINUOUS,
+            true,
+            None,
+            None,
+        );
         assert_eq!(payload["type"], "ask");
         assert_eq!(payload["text"], "你好");
         assert_eq!(payload["request_id"], "req-1");
@@ -224,7 +237,8 @@ mod tests {
         assert_eq!(payload["source"], "camellya-terminal-cli");
         assert!(payload.get("source_fields").is_none());
 
-        let http_payload = build_ask_payload("你好", "req-2", None, SOURCE_HEADLESS, false, None);
+        let http_payload =
+            build_ask_payload("你好", "req-2", None, SOURCE_HEADLESS, false, None, None);
         assert!(http_payload.get("type").is_none());
         assert!(http_payload.get("username").is_none());
         assert!(http_payload.get("source_fields").is_none());
@@ -246,6 +260,7 @@ mod tests {
                 source,
                 websocket,
                 Some(access),
+                None,
             );
             assert_eq!(
                 payload["source_fields"],
@@ -258,6 +273,18 @@ mod tests {
             assert_eq!(payload["source"], source);
             assert_eq!(payload["username"], "小林");
             assert_eq!(payload["text"], "看一下这个目录");
+            let target = " ./a b.txt ";
+            for device in [None, Some(access)] {
+                let ask =
+                    build_ask_payload("问题", "id", None, source, websocket, device, Some(target));
+                let mut expected = if device.is_some() {
+                    payload["source_fields"].clone()
+                } else {
+                    json!({})
+                };
+                expected["目标对象"] = json!(target);
+                assert_eq!(ask["source_fields"], expected);
+            }
         }
     }
 

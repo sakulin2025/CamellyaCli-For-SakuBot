@@ -37,9 +37,20 @@ struct Cli {
     #[arg(long, value_name = "问题", num_args = 1.., action = clap::ArgAction::Set, conflicts_with = "init")]
     headless: Option<Vec<String>>,
 
+    /// 仅首轮附带目标对象原文，不读取或上传文件
+    #[arg(short, long, value_name = "目标", conflicts_with = "init", value_parser = parse_target)]
+    target: Option<String>,
+
     /// 初始化或修改连接配置：先验证现有配置是否可连接，再按需修改
     #[arg(long)]
     init: bool,
+}
+
+fn parse_target(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err("目标对象必须是非空单行文本".into());
+    }
+    Ok(value.to_owned())
 }
 
 impl Cli {
@@ -136,6 +147,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             &config,
             &token,
             question,
+            cli.target.as_deref(),
             &mut out,
             &mut status_out,
         )
@@ -148,7 +160,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         });
     }
 
-    chat::run_chat(&config, &token, initial_message).await?;
+    chat::run_chat(&config, &token, initial_message, cli.target).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -188,6 +200,24 @@ mod tests {
             Some("-示例")
         );
         assert!(parse(&["camellya", "  "]).is_err());
+    }
+
+    #[test]
+    fn target_is_separate_from_the_question() {
+        for (args, expected) in [
+            (vec!["--target", "a b.txt"], None),
+            (vec!["-t", "a b.txt", "首轮"], Some("首轮")),
+            (
+                vec!["--target", "a b.txt", "--headless", "单轮"],
+                Some("单轮"),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("camellya").chain(args)).unwrap();
+            assert_eq!(cli.target.as_deref(), Some("a b.txt"));
+            assert_eq!(cli.initial_message().unwrap().as_deref(), expected);
+        }
+        assert!(Cli::try_parse_from(["camellya", "-t", "a", "--init"]).is_err());
+        assert!(Cli::try_parse_from(["camellya", "-t", "a\nb"]).is_err());
     }
 
     #[test]

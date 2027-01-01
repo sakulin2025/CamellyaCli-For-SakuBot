@@ -34,12 +34,32 @@ pub fn wrap(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
     rows
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TargetStatus {
+    None,
+    Attached,
+    MissingHint,
+}
+
+fn rule(width: usize, label: Option<Span<'static>>) -> Line<'static> {
+    match label {
+        Some(label) => Line::from(vec![
+            "── ".dark_gray(),
+            label,
+            " ".into(),
+            "─".repeat(width).dark_gray(),
+        ]),
+        None => Line::from("─".repeat(width)).dark_gray(),
+    }
+}
+
 pub fn draw<'a>(
     frame: &mut Frame,
     labels: impl DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
     tick: usize,
     prompt: &str,
     input: &Input,
+    target: TargetStatus,
 ) -> u16 {
     let area = frame.area();
     let width = area.width as usize;
@@ -47,7 +67,12 @@ pub fn draw<'a>(
         return 0;
     }
     let mut y = area.y;
-    let capacity = area.height.saturating_sub(2) as usize;
+    let reserved = if target == TargetStatus::MissingHint {
+        3
+    } else {
+        2
+    };
+    let capacity = area.height.saturating_sub(reserved) as usize;
     let skip = labels.len().saturating_sub(capacity);
     let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][tick % 10];
     for (i, label) in labels.skip(skip).enumerate() {
@@ -62,9 +87,9 @@ pub fn draw<'a>(
         );
         y += 1;
     }
-    let rule = Line::from("─".repeat(width)).dark_gray();
     if y + 1 < area.bottom() {
-        frame.render_widget(&rule, Rect::new(0, y, area.width, 1));
+        let label = (target != TargetStatus::None).then(|| "本轮问答将额外附带对象信息".cyan());
+        frame.render_widget(rule(width, label), Rect::new(0, y, area.width, 1));
         y += 1;
     }
     let prefix = if prompt.width() + 2 < width {
@@ -92,7 +117,9 @@ pub fn draw<'a>(
     );
     frame.set_cursor_position((x.min(width - 1) as u16, y));
     if y + 1 < area.bottom() {
-        frame.render_widget(rule, Rect::new(0, y + 1, area.width, 1));
+        let warning =
+            (target == TargetStatus::MissingHint).then(|| "Agent 可能无法访问到目标对象".yellow());
+        frame.render_widget(rule(width, warning), Rect::new(0, y + 1, area.width, 1));
     }
     y - area.y
 }
@@ -113,6 +140,37 @@ mod tests {
     }
 
     #[test]
+    fn target_labels_follow_the_first_question_and_device_hint() {
+        let mut terminal = Terminal::new(TestBackend::new(48, 3)).unwrap();
+        for status in [
+            TargetStatus::MissingHint,
+            TargetStatus::Attached,
+            TargetStatus::None,
+        ] {
+            terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        std::iter::empty(),
+                        0,
+                        "你> ",
+                        &Input::default(),
+                        status,
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = |y: u16| (0..48).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            assert_eq!(row(0).starts_with("── 本"), status != TargetStatus::None);
+            assert_eq!(row(1).chars().next(), Some('你'));
+            assert_eq!(
+                row(2).starts_with("── Agent"),
+                status == TargetStatus::MissingHint
+            );
+        }
+    }
+
+    #[test]
     fn narrow_view_keeps_editor_cursor_and_shows_hidden_count() {
         let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
         let input = Input::new("查一下今天的日志".into());
@@ -124,6 +182,7 @@ mod tests {
                     0,
                     "你> ",
                     &input,
+                    TargetStatus::None,
                 );
             })
             .unwrap();

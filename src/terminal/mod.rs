@@ -9,6 +9,7 @@ use crossterm::{
 };
 pub use input::Action;
 use ratatui::{TerminalOptions, Viewport, prelude::*};
+pub use render::TargetStatus;
 use std::io::{self, Stdout};
 
 type Screen = Terminal<CrosstermBackend<Stdout>>;
@@ -121,7 +122,7 @@ impl Ui {
         Ok(())
     }
 
-    pub fn redraw(&mut self, prompt: &str) -> io::Result<()> {
+    pub fn redraw(&mut self, prompt: &str, target: TargetStatus) -> io::Result<()> {
         let size = terminal::size()?;
         if size != self.size {
             // Ratatui 0.30 缩窄窗口时会清屏。只从编辑行向上定位，重建内联区域。
@@ -138,6 +139,7 @@ impl Ui {
                 self.tick,
                 prompt,
                 &self.editor.input,
+                target,
             );
         })?;
         Ok(())

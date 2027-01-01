@@ -217,6 +217,7 @@ pub async fn ask_once<W: Write, R: Write>(
     config: &AppConfig,
     token: &str,
     text: &str,
+    target: Option<&str>,
     out: &mut W,
     status_out: &mut R,
 ) -> Result<RunStatus, String> {
@@ -241,6 +242,7 @@ pub async fn ask_once<W: Write, R: Write>(
         SOURCE_HEADLESS,
         false,
         device_access,
+        target,
     );
 
     let response = client
